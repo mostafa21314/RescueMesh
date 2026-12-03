@@ -133,6 +133,7 @@ dependencies = [
  "clap",
  "common",
  "serde_json",
+ "sysinfo",
  "tokio",
  "tracing",
  "tracing-subscriber",

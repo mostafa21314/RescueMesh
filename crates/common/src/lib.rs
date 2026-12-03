@@ -6,6 +6,7 @@ pub mod config;
 pub mod counters;
 pub mod model;
 pub mod msg;
+pub mod peer;
 pub mod rng;
 pub mod rr;
 pub mod wire;
