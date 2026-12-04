@@ -17,8 +17,13 @@ path = "src/main.rs"
 name = "stress"
 path = "src/bin/stress.rs"
 
+[[bin]]
+name = "p2pbench"
+path = "src/bin/p2pbench.rs"
+
 [dependencies]
 anyhow.workspace = true
+sysinfo.workspace = true
 clap.workspace = true
 common.workspace = true
 serde_json.workspace = true

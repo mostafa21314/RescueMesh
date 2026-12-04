@@ -265,6 +265,9 @@ pub enum Message {
     /// Answer to `RecoveryRequest` from a node that is starting or recovering
     /// itself: it has no authoritative state to give, so the requester skips
     /// it. `has_state` is false for a process that just started empty.
+    /// Phase 2: client ↔ client (P2P) and client ↔ directory. Cloud nodes
+    /// ignore it; see docs/p2p.md.
+    Peer(crate::peer::PeerMsg),
     RecoveryUnavailable {
         node_id: NodeId,
         phase: NodePhase,
@@ -313,6 +316,7 @@ impl Message {
             Message::RecoveryChunk { .. } => "RecoveryChunk",
             Message::RecoveryComplete { .. } => "RecoveryComplete",
             Message::RecoveryUnavailable { .. } => "RecoveryUnavailable",
+            Message::Peer(_) => "Peer",
         }
     }
 }

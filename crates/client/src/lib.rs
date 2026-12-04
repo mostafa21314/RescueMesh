@@ -6,6 +6,7 @@
 //! request_id to all nodes with attempt + 1, up to `max_attempts`. Each
 //! request carries the highest epoch the client has seen in any response.
 
+pub mod p2p;
 pub mod stats;
 pub mod stress;
 

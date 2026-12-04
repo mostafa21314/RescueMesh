@@ -4,6 +4,11 @@
 gating](docs/allocation-v3.md) fix cross-node resource double booking. Rebuild
 all six PCs and rerun smoke/pilot tests in new result directories.
 
+**Phase 2, direct P2P after discovery:** peers send incident summaries, offers and
+assignment updates straight to each other; seven design decisions, each implemented
+both ways and measured over 350 runs, in [docs/p2p.md](docs/p2p.md)
+(`target/release/peer` for the demo, `target/release/p2pbench` for the study).
+
 CSCE 4411 Distributed Systems term project (Group 7), in Rust.
 
 **Current transport: UDP Request–Reply.** Any Windows/Linux PC can be a server,

@@ -775,3 +775,55 @@ failure, real subprocess stress, load controls and Python/Rust interoperability.
 See [udp-phase1.md](udp-phase1.md) for the wire limits and remaining reliability
 constraints: bounded retries, volatile state, reply-before-replication and
 eventual consistency do not establish exactly-once execution or durable commits.
+
+## Phase 2: direct P2P communication after discovery (D46–D53)
+
+Full alternatives, measurements (350 runs) and final choices: [p2p.md](p2p.md).
+Each decision is a switch in `client::p2p::P2pConfig` and the `peer` CLI.
+
+### D46. Bare datagrams with an application ack, not `rr` sessions (`transport`) (decided)
+Alternatives: Phase 1 `rr` sessions; bare datagrams; TCP. Measured (P1): 2.0 vs
+4.1–5.4 datagrams per message, p99 at 20 % loss 104–128 ms vs 415–1,424 ms,
+22–42 % less CPU. Accepted: 1,200-byte message limit, no ordering (payloads
+carry `version`). TCP rejected: a second transport after Phase 1 moved to UDP.
+
+### D47. Cached sessions when `rr` is used (`sessions`) (decided)
+Per-message sessions double completion time and CPU; an LRU of 4 thrashes as soon
+as a peer has more contacts (53 % reconnects at 8). Cached is unbounded but only
+used with `rr`, which D46 makes non-default.
+
+### D48. Per-message acknowledgement (`ack`) (decided)
+No ack loses exactly the loss rate while reporting success, so the offline layer
+could not hold undelivered messages. Batching (10 ms) saves 40 % of ack datagrams
+only for a sustained 100 msg/s one-to-one stream; at RescueMesh's < 1 msg/s per
+pair it saves nothing and adds 10 ms.
+
+### D49. Cache endpoints until a send fails, suspect after 2 attempts (`resolve`) (changed)
+First version: invalidate after the whole retry budget; measured p99 1.9 s under
+churn. Changed to suspect after 2 attempts (≈ 90 ms): p99 107 ms, 100 % delivered.
+Every-time lookup: correct but 3.4× the directory load and 2× the median latency;
+a 2 s TTL loses 2.7–8.8 % of messages under churn.
+
+### D50. Envelopes name their addressee; a mismatch is refused (`check_identity`) (decided)
+With reused addresses, no check delivered 56–107 messages per run to the wrong
+user and lost 7–13 %; the check gives 0 and 100 %. A handshake identity exchange
+was rejected: datagrams have no session, and a per-message field also covers an
+address reused during a session.
+
+### D51. No cloud relay: a failed direct send is the offline layer's (`fallback`) (decided)
+A cloud relay restores delivery to cloud-only-reachable peers (50 % → 100 % with
+half the peers firewalled) but puts payloads back in the cloud (161 KB per 5 s
+from 16 peers) after a ≈ 480 ms wait. The lab network has no such peers; the
+offline layer receives `Unreachable` and holds the message instead.
+
+### D52. One shared socket per client process (`Bind::Shared`) (decided)
+Own socket per user: 2 file descriptors per user (1,052 at 512 users, over Linux's
+default 1,024) and 1.8× the CPU of one shared socket (constant ≈ 27 fds). Users of
+one process share an address; the envelope's `to` (D50) demultiplexes.
+
+### D53. No NAT traversal (decided)
+The lab LAN and ZeroTier give every PC a reachable address; D51 measured the
+TURN-like alternative. Limitation recorded in p2p.md.
+
+The P2P layer resolves endpoints through a stand-in directory with the Discovery
+Service's `Register` / `Lookup` contract until the replicated service is merged.
