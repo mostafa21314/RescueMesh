@@ -15,6 +15,9 @@
 //! offer's or assignment's `expires_at_ms`, an incident report's
 //! `timestamp_ms + ttl_ms`, a disseminated rumor's age limit, which its
 //! receivers enforce anyway). [`PendingQueue::expire`] drops entries past it.
+//!
+//! **Size.** At most `max_entries`; when full, the oldest entry makes room
+//! for the new one (the newest updates are the most likely to matter).
 
 use common::peer::{PeerPayload, UserId};
 use common::{Incident, RequestId};
@@ -62,6 +65,8 @@ pub struct QueueStats {
     pub obsolete: u64,
     /// Dropped because its deadline passed before it could be delivered.
     pub expired: u64,
+    /// Dropped (the oldest) to make room in a full queue.
+    pub overflow: u64,
     /// Taken out to be sent again.
     pub taken: u64,
 }
@@ -74,6 +79,8 @@ pub struct Limits {
     /// Age limit of a disseminated rumor (`DissemConfig::max_age`): an older
     /// copy is discarded by its receivers, so it is not worth keeping.
     pub rumor_max_age_ms: u64,
+    /// Most entries kept at once.
+    pub max_entries: usize,
 }
 
 impl Default for Limits {
@@ -81,6 +88,7 @@ impl Default for Limits {
         Self {
             max_retention_ms: 60_000,
             rumor_max_age_ms: 30_000,
+            max_entries: 1_024,
         }
     }
 }
@@ -147,6 +155,10 @@ impl PendingQueue {
                 }
                 self.entries.remove(i);
             }
+        }
+        while self.entries.len() >= self.limits.max_entries.max(1) {
+            self.entries.pop_front();
+            self.stats.overflow += 1;
         }
         let id = Uuid::new_v4();
         self.entries.push_back(Entry {
@@ -383,6 +395,20 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(q.entries().next().unwrap().deadline_ms, 6_000);
+    }
+
+    #[test]
+    fn a_full_queue_drops_its_oldest_entry() {
+        let mut q = PendingQueue::with_limits(Limits {
+            max_entries: 2,
+            ..Limits::default()
+        });
+        q.push(note("bob", "1"), 1).unwrap();
+        q.push(note("bob", "2"), 2).unwrap();
+        q.push(note("bob", "3"), 3).unwrap();
+        let left: Vec<_> = q.entries().map(|e| e.pending.clone()).collect();
+        assert_eq!(left, vec![note("bob", "2"), note("bob", "3")]);
+        assert_eq!(q.stats().overflow, 1);
     }
 
     #[test]
