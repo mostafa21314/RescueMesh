@@ -7,6 +7,8 @@ use common::config::PeerConfig;
 pub(super) struct Progress {
     pub(super) incarnation: Option<uuid::Uuid>,
     pub(super) stats: SyncProgress,
+    /// Lease-table cursor; same incarnation rule as the results cursor.
+    pub(super) lease_cursor: u64,
 }
 
 async fn page(
@@ -15,11 +17,11 @@ async fn page(
     stream: &mut Stream,
     recovery: bool,
 ) -> anyhow::Result<SyncReply> {
-    let (incarnation, after_revision) = {
+    let (incarnation, after_revision, lease_after) = {
         let progress = shared.sync.lock().unwrap();
         progress
             .get(&peer.id)
-            .map_or((None, 0), |p| (p.incarnation, p.stats.cursor))
+            .map_or((None, 0, 0), |p| (p.incarnation, p.stats.cursor, p.lease_cursor))
     };
     tokio::time::timeout(Duration::from_secs(3), async {
         let request = Message::SyncRequest {
@@ -27,6 +29,7 @@ async fn page(
             incarnation,
             after_revision,
             recovery,
+            lease_after,
         };
         let bytes = write_frame(stream, &request).await?;
         shared.stats.sent.add("SyncRequest", bytes);
@@ -65,6 +68,9 @@ fn install(shared: &Arc<Shared>, peer: NodeId, reply: &SyncReply) -> bool {
     if !reply.presence.is_empty() {
         st.discovery.merge_many(reply.presence.clone(), unix_ms());
     }
+    for record in &reply.leases {
+        st.leases.merge(record.clone());
+    }
     if st.phase == NodePhase::Ready
         && !reply.electing
         && reply.server.is_none_or(|id| {
@@ -82,6 +88,7 @@ fn install(shared: &Arc<Shared>, peer: NodeId, reply: &SyncReply) -> bool {
     entry.stats.node_id = peer;
     entry.stats.cursor = reply.next_revision;
     entry.stats.latest = reply.latest_revision;
+    entry.lease_cursor = reply.lease_next;
     entry.stats.repaired_results += repaired;
     true
 }
@@ -106,7 +113,9 @@ pub(super) async fn run(shared: Arc<Shared>, peer: PeerConfig) {
         .await;
         match result {
             Ok(reply) if reply.phase == NodePhase::Ready => {
-                if install(&shared, peer.id, &reply) && reply.next_revision < reply.latest_revision
+                if install(&shared, peer.id, &reply)
+                    && (reply.next_revision < reply.latest_revision
+                        || reply.lease_next < reply.lease_latest)
                 {
                     tokio::task::yield_now().await;
                     continue;
@@ -137,6 +146,7 @@ pub(super) async fn fetch(
     tokio::time::timeout(crate::recovery::FETCH_TIMEOUT, async {
         let mut stream = Stream::connect(&peer.addr).await?;
         let mut records = Vec::new();
+        let mut leases = Vec::new();
         let mut bytes = 0;
         let mut first = true;
         loop {
@@ -150,11 +160,13 @@ pub(super) async fn fetch(
             anyhow::ensure!(install(shared, peer.id, &reply), "node muted during repair");
             bytes += serde_json::to_vec(&reply)?.len() as u64;
             records.extend(reply.records);
-            if reply.next_revision == reply.latest_revision {
+            leases.extend(reply.leases);
+            if reply.next_revision == reply.latest_revision && reply.lease_next == reply.lease_latest {
                 return Ok(Fetched::Snapshot(Snapshot {
                     peer: peer.id,
                     records,
                     presence: reply.presence,
+                    leases,
                     epoch: reply.epoch,
                     server: reply.server,
                     electing: reply.electing,

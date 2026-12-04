@@ -10,6 +10,7 @@
 //! * `pool`      – bounded planning queue and worker threads
 //! * `tables`    – request table and results table
 //! * `peers`     – on-demand peer links with reconnect and backoff
+//! * `leases`    – Phase 2 lease table: authority decisions, conflicts, replication (sans-IO)
 //! * `node`      – listener, request handling, replication
 
 pub mod campus;
@@ -17,6 +18,7 @@ pub mod discovery;
 pub mod election;
 pub mod graph;
 pub mod hungarian;
+pub mod leases;
 pub mod ledger;
 pub mod load;
 pub mod node;

@@ -163,6 +163,71 @@ impl Allocator {
     }
 }
 
+impl Allocator {
+    /// A client lease (docs/phase2-leases-conflicts.md) as a one-assignment
+    /// plan, so it shares the owner's issued-reservation ledger with the
+    /// planner: neither can hand out units the other holds.
+    fn lease_plan(&self, resource: ResourceId, units: u32, from: u64, until: u64) -> Option<Plan> {
+        let (kind, _) = *self.resources.get(&resource)?;
+        Some(Plan {
+            incident_id: uuid::Uuid::nil(),
+            priority: 0,
+            ranked_responders: Vec::new(),
+            assignments: vec![Assignment {
+                incident_id: uuid::Uuid::nil(),
+                assignee: Assignee::Resource {
+                    resource_id: resource,
+                    kind,
+                    quantity: units,
+                },
+                created_at_ms: from,
+                expires_at_ms: until,
+            }],
+            route: Vec::new(),
+            route_cost: 0,
+            shortfall: Vec::new(),
+            planned_at_ms: from,
+        })
+    }
+
+    /// Re-installs a lease this node granted before a recovery, unchecked
+    /// (like `restore_known` for plans).
+    pub fn restore_lease(&mut self, op: RequestId, resource: ResourceId, units: u32, from: u64, until: u64, now: u64) {
+        if let Some(plan) = self.lease_plan(resource, units, from, until) {
+            if self.validate(self.me, &plan) {
+                self.issued.apply(op, &plan, now);
+            }
+        }
+    }
+}
+
+impl crate::leases::Capacity for Allocator {
+    fn hold(&mut self, op: RequestId, resource: ResourceId, units: u32, from: u64, until: u64, now: u64) -> bool {
+        match self.lease_plan(resource, units, from, until) {
+            Some(plan) => {
+                // `reserve` re-checks capacity excluding this op's own hold,
+                // so a renewal extends it rather than counting it twice.
+                if !self.validate(self.me, &plan) || !self.issued.can_commit(op, &plan, now) {
+                    return false;
+                }
+                self.issued.apply(op, &plan, now);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn unhold(&mut self, op: RequestId, resource: ResourceId, now: u64) {
+        if let Some(plan) = self.lease_plan(resource, 1, now, now) {
+            self.issued.release(op, &plan, now);
+        }
+    }
+
+    fn quarantined(&self) -> bool {
+        self.quarantine.is_some_and(|until| until > Instant::now())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

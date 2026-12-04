@@ -135,6 +135,13 @@ pub enum PeerPayload {
         assignee: UserId,
         expires_at_ms: u64,
         version: u64,
+        /// The assignee claimed it while the authority was unreachable; it is
+        /// not confirmed until reconciled (docs/phase2-leases-conflicts.md).
+        #[serde(default)]
+        speculative: bool,
+        /// Version of the cloud lease record the update is based on (0: none).
+        #[serde(default)]
+        lease_version: u64,
     },
     /// Free text, for the interactive demo.
     Note { text: String },

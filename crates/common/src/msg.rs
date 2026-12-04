@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 4: Phase 2 leases (docs/phase2-leases-conflicts.md).
+pub const PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllocationStatus {
@@ -103,6 +104,13 @@ pub struct SyncReply {
     pub records: Vec<RecoveryRecord>,
     #[serde(default)]
     pub presence: Vec<crate::peer::PeerRecord>,
+    /// Lease records changed after the request's `lease_after`, at most 64.
+    #[serde(default)]
+    pub leases: Vec<crate::lease::LeaseRecord>,
+    #[serde(default)]
+    pub lease_next: u64,
+    #[serde(default)]
+    pub lease_latest: u64,
     pub results_digest: u64,
     pub epoch: Epoch,
     pub server: Option<NodeId>,
@@ -195,6 +203,9 @@ pub enum Message {
         after_revision: u64,
         #[serde(default)]
         recovery: bool,
+        /// Lease-table revision cursor (same incarnation rule).
+        #[serde(default)]
+        lease_after: u64,
     },
     SyncReply(Box<SyncReply>),
     /// Compare a fixed cohort, or a retention-safe whole-table baseline.
@@ -263,6 +274,8 @@ pub enum Message {
         records: Vec<RecoveryRecord>,
         #[serde(default)]
         presence: Vec<crate::peer::PeerRecord>,
+        #[serde(default)]
+        leases: Vec<crate::lease::LeaseRecord>,
     },
     RecoveryComplete {
         node_id: NodeId,
@@ -277,6 +290,32 @@ pub enum Message {
     /// Phase 2: client ↔ client (P2P) and client ↔ directory. Cloud nodes
     /// ignore it; see docs/p2p.md.
     Peer(crate::peer::PeerMsg),
+    /// Phase 2 leases: client → every node. Retries reuse `op.op_id` with
+    /// `attempt + 1`. Only the item's authority decides.
+    LeaseRequest {
+        op: crate::lease::LeaseOp,
+        attempt: u32,
+    },
+    /// Node → client. `record` is the answering node's copy after the op.
+    LeaseReply {
+        op_id: RequestId,
+        answered_by: NodeId,
+        outcome: crate::lease::LeaseOutcome,
+        record: Option<crate::lease::LeaseRecord>,
+    },
+    /// Authority → peers: records it changed (at most 64).
+    LeaseReplicate {
+        origin: NodeId,
+        records: Vec<crate::lease::LeaseRecord>,
+    },
+    /// Diagnostic/demo: this node's copy of one item, or of every item.
+    LeaseQuery {
+        key: Option<crate::lease::LeaseKey>,
+    },
+    LeaseTable {
+        node_id: NodeId,
+        records: Vec<crate::lease::LeaseRecord>,
+    },
     RecoveryUnavailable {
         node_id: NodeId,
         phase: NodePhase,
@@ -327,6 +366,11 @@ impl Message {
             Message::RecoveryComplete { .. } => "RecoveryComplete",
             Message::RecoveryUnavailable { .. } => "RecoveryUnavailable",
             Message::Peer(_) => "Peer",
+            Message::LeaseRequest { .. } => "LeaseRequest",
+            Message::LeaseReply { .. } => "LeaseReply",
+            Message::LeaseReplicate { .. } => "LeaseReplicate",
+            Message::LeaseQuery { .. } => "LeaseQuery",
+            Message::LeaseTable { .. } => "LeaseTable",
         }
     }
 }
@@ -335,6 +379,8 @@ impl Message {
 pub struct NodeStatus {
     #[serde(default)]
     pub allocation: Option<AllocationStatus>,
+    #[serde(default)]
+    pub leases: Option<crate::lease::LeaseStatus>,
     #[serde(default)]
     pub server_unix_ms: u64,
     #[serde(default)]
@@ -449,6 +495,8 @@ pub struct NodeProbe {
     pub results: usize,
     #[serde(default)]
     pub presence_count: usize,
+    #[serde(default)]
+    pub lease_records: usize,
 }
 
 #[cfg(test)]
@@ -459,6 +507,7 @@ mod tests {
     fn status_round_trips_through_json() {
         let st = NodeStatus {
             allocation: None,
+            leases: None,
             server_unix_ms: 0,
             protocol_version: PROTOCOL_VERSION,
             configuration: None,

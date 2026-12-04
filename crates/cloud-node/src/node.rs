@@ -6,6 +6,7 @@ use crate::allocation::Allocator;
 use crate::campus::Campus;
 use crate::discovery::{DiscoveryTable, RegisterOutcome};
 use crate::election::{self, Action, Bid, Core, Outcome, Record};
+use crate::leases::LeaseTable;
 use crate::ledger::Ledger;
 use crate::load::LoadMonitor;
 use crate::peers::PeerLinks;
@@ -64,6 +65,8 @@ struct State {
     recovery_epoch: Epoch,
     tables: Tables,
     discovery: DiscoveryTable,
+    /// Phase 2 leases (docs/phase2-leases-conflicts.md).
+    leases: LeaseTable,
     core: Core,
     /// The connection each request last arrived on; the node answers there
     /// when it finishes the request, including after a takeover.
@@ -151,6 +154,15 @@ impl NodeHandle {
             .unwrap()
             .discovery
             .snapshot(now_ms)
+    }
+
+    /// This node's copy of the replicated lease table.
+    pub fn lease_snapshot(&self) -> Vec<common::lease::LeaseRecord> {
+        self.shared.state.lock().unwrap().leases.records().cloned().collect()
+    }
+
+    pub fn lease_status(&self) -> common::lease::LeaseStatus {
+        self.shared.state.lock().unwrap().leases.status(unix_ms())
     }
 
     /// Diagnostic: this node's view of one request (for test failure output).
@@ -265,6 +277,13 @@ pub async fn start_with_listener(
             recovery_epoch: 0,
             tables: Tables::default(),
             discovery: DiscoveryTable::new(),
+            leases: LeaseTable::from_campus(
+                cfg.node_id,
+                std::iter::once(cfg.node_id)
+                    .chain(cfg.peers.iter().map(|p| p.id))
+                    .collect(),
+                &campus,
+            ),
             core,
             reply_to: HashMap::new(),
             inflight: HashSet::new(),
@@ -605,6 +624,9 @@ async fn recover(shared: Arc<Shared>, cause: Cause) {
             if !snap.presence.is_empty() {
                 st.discovery.merge_many(snap.presence, unix_ms());
             }
+            for record in snap.leases {
+                st.leases.merge(record);
+            }
         }
         report.new_results += st.recovery_inserted;
         st.recovery_inserted = 0;
@@ -619,6 +641,15 @@ async fn recover(shared: Arc<Shared>, cause: Cause) {
             );
         }
         *shared.ledger.lock().unwrap() = ledger;
+        {
+            // Leases this node is authority for hold units in its allocator:
+            // re-install them (a no-op after a mute, which kept memory).
+            let now_ms = unix_ms();
+            let mut allocation = shared.allocation.lock().unwrap();
+            for (op, resource, units, from, until) in st.leases.own_holds(now_ms) {
+                allocation.restore_lease(op, resource, units, from, until, now_ms);
+            }
+        }
         if matches!(cause, Cause::Start) {
             shared.allocation.lock().unwrap().cold_rejoin();
         }
@@ -716,7 +747,9 @@ fn serve_snapshot(shared: &Shared, node_id: NodeId, since_ms: Option<u64>, reply
             node_id: shared.cfg.node_id,
             phase: st.phase,
             has_state: st.has_been_ready
-                && (st.tables.len() != (0, 0) || st.discovery.len(unix_ms()) > 0),
+                && (st.tables.len() != (0, 0)
+                    || st.discovery.len(unix_ms()) > 0
+                    || st.leases.records().next().is_some()),
         });
         return;
     }
@@ -736,6 +769,7 @@ fn serve_snapshot(shared: &Shared, node_id: NodeId, since_ms: Option<u64>, reply
                 let _ = reply.send(Message::RecoveryChunk {
                     records: chunk.to_vec(),
                     presence: Vec::new(),
+                    leases: Vec::new(),
                 });
             }
             note(t, &mut max_hold);
@@ -763,6 +797,7 @@ fn serve_snapshot(shared: &Shared, node_id: NodeId, since_ms: Option<u64>, reply
                 let _ = reply.send(Message::RecoveryChunk {
                     records,
                     presence: Vec::new(),
+                    leases: Vec::new(),
                 });
             }
             count
@@ -777,6 +812,19 @@ fn serve_snapshot(shared: &Shared, node_id: NodeId, since_ms: Option<u64>, reply
         let _ = reply.send(Message::RecoveryChunk {
             records: Vec::new(),
             presence: chunk.to_vec(),
+            leases: Vec::new(),
+        });
+    }
+    // And the lease table, likewise.
+    let (st, t) = lock();
+    let lease_records: Vec<_> = st.leases.records().cloned().collect();
+    note(t, &mut max_hold);
+    drop(st);
+    for chunk in lease_records.chunks(64) {
+        let _ = reply.send(Message::RecoveryChunk {
+            records: Vec::new(),
+            presence: Vec::new(),
+            leases: chunk.to_vec(),
         });
     }
     // The role view is read last, so it is at least as new as the records.
@@ -921,6 +969,7 @@ fn handle(shared: &Arc<Shared>, msg: Message, reply: &Reply) {
             Message::Replicate { .. }
                 | Message::ReplicateBatch { .. }
                 | Message::ReplicatePresence { .. }
+                | Message::LeaseReplicate { .. }
                 | Message::SyncRequest { .. }
                 | Message::ResultsDigestRequest { .. }
                 | Message::StatusRequest
@@ -951,15 +1000,21 @@ fn handle(shared: &Arc<Shared>, msg: Message, reply: &Reply) {
             incarnation,
             after_revision,
             recovery,
+            lease_after,
         } => {
             if !shared.cfg.peers.iter().any(|p| p.id == node_id) {
                 return;
             }
             let st = shared.state.lock().unwrap();
-            let after = if incarnation == Some(shared.incarnation) {
-                after_revision
+            let (after, lease_after) = if incarnation == Some(shared.incarnation) {
+                (after_revision, lease_after)
             } else {
-                0
+                (0, 0)
+            };
+            let (lease_next, lease_latest, leases) = if st.phase == NodePhase::Ready {
+                st.leases.sync_page(lease_after)
+            } else {
+                (lease_after, lease_after, Vec::new())
             };
             let held = Instant::now();
             let (next_revision, latest_revision, records) = if st.phase == NodePhase::Ready {
@@ -990,6 +1045,9 @@ fn handle(shared: &Arc<Shared>, msg: Message, reply: &Reply) {
                 latest_revision,
                 records,
                 presence,
+                leases,
+                lease_next,
+                lease_latest,
                 results_digest: st.tables.results_digest(),
                 epoch: st.core.epoch(),
                 server: st.core.server(),
@@ -1170,6 +1228,34 @@ fn handle(shared: &Arc<Shared>, msg: Message, reply: &Reply) {
             }
             st.discovery.merge_many(records, unix_ms());
         }
+        Message::LeaseRequest { op, attempt } => on_lease(shared, op, attempt, reply),
+        Message::LeaseReplicate { origin, records } => {
+            if records.len() > 64 || !shared.cfg.peers.iter().any(|p| p.id == origin) {
+                return;
+            }
+            shared.peers.heard_from(origin);
+            let mut st = shared.state.lock().unwrap();
+            if st.phase == NodePhase::Muted {
+                return;
+            }
+            for record in records {
+                // Only an item's authority replicates it.
+                if record.authority == origin {
+                    st.leases.merge(record);
+                }
+            }
+        }
+        Message::LeaseQuery { key } => {
+            let st = shared.state.lock().unwrap();
+            let records = match key {
+                Some(k) => st.leases.get(&k).cloned().into_iter().collect(),
+                None => st.leases.records().cloned().collect(),
+            };
+            let _ = reply.send(Message::LeaseTable {
+                node_id: shared.cfg.node_id,
+                records,
+            });
+        }
         Message::Peer(peer_msg) => {
             handle_peer_msg(shared, peer_msg, reply);
         }
@@ -1269,6 +1355,61 @@ fn handle_peer_msg(shared: &Arc<Shared>, msg: common::peer::PeerMsg, reply: &Rep
         _ => return,
     };
     let _ = reply.send(Message::Peer(response));
+}
+
+/// One client lease operation. Only the item's authority decides; the other
+/// nodes answer `NotAuthority` with their replica, so the client can tell an
+/// unreachable authority from an unreachable cloud. A muted or recovering
+/// node answers nothing (`handle` drops the message).
+fn on_lease(shared: &Arc<Shared>, op: common::lease::LeaseOp, attempt: u32, reply: &Reply) {
+    use common::lease::LeaseOutcome;
+    let me = shared.cfg.node_id;
+    let mut st = shared.state.lock().unwrap();
+    if st.phase != NodePhase::Ready {
+        return;
+    }
+    let now = unix_ms();
+    let (outcome, changed) = {
+        let mut allocation = shared.allocation.lock().unwrap();
+        st.leases.decide(&op, now, &mut *allocation)
+    };
+    let record = st.leases.get(op.kind.key()).cloned();
+    if let Some(rec) = changed {
+        // Queued before the reply is sent, under the state lock: like plans,
+        // the client can hear of a change before the peers do (limitation in
+        // the design doc), but every change is on its way to them.
+        shared.peers.broadcast(Message::LeaseReplicate {
+            origin: me,
+            records: vec![rec],
+        });
+    }
+    match &outcome {
+        LeaseOutcome::Conflict { kind, provisional_winner, .. } => tracing::warn!(
+            node = me,
+            op_id = %op.op_id,
+            holder = %op.holder,
+            key = %op.kind.key(),
+            kind = kind.as_str(),
+            provisional_winner,
+            "lease conflict: item enters RECONCILIATION"
+        ),
+        LeaseOutcome::NotAuthority { .. } => {}
+        other => tracing::debug!(
+            node = me,
+            op_id = %op.op_id,
+            attempt,
+            op = op.kind.name(),
+            key = %op.kind.key(),
+            outcome = other.name(),
+            "lease op"
+        ),
+    }
+    let _ = reply.send(Message::LeaseReply {
+        op_id: op.op_id,
+        answered_by: me,
+        outcome,
+        record,
+    });
 }
 
 fn on_submit(
@@ -1695,6 +1836,18 @@ async fn sweep_loop(shared: Arc<Shared>) {
         let st = &mut *guard;
         st.tables.sweep(Instant::now(), ttl);
         st.discovery.sweep(unix_ms());
+        if st.phase == NodePhase::Ready {
+            let changed = {
+                let mut allocation = shared.allocation.lock().unwrap();
+                st.leases.sweep(unix_ms(), &mut *allocation)
+            };
+            for chunk in changed.chunks(64) {
+                shared.peers.broadcast(Message::LeaseReplicate {
+                    origin: shared.cfg.node_id,
+                    records: chunk.to_vec(),
+                });
+            }
+        }
         let tables = &st.tables;
         let now = Instant::now();
         let lease = Duration::from_millis(shared.cfg.scheduling.request_lease_ms);
@@ -1766,6 +1919,7 @@ fn status(shared: &Shared) -> NodeStatus {
         requests,
         results,
         results_digest: st.tables.results_digest(),
+        leases: Some(st.leases.status(unix_ms())),
         presence_count: st.discovery.len(unix_ms()),
         presence_digest: st.discovery.digest(unix_ms()),
         queue_len: load.queued,
@@ -1823,5 +1977,6 @@ fn probe(shared: &Shared) -> NodeProbe {
         requests,
         results,
         presence_count: st.discovery.len(unix_ms()),
+        lease_records: st.leases.records().count(),
     }
 }
