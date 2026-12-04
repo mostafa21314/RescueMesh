@@ -415,10 +415,15 @@ impl Peer {
         let inner = Arc::new(Inner {
             record: Mutex::new(PeerRecord {
                 user_id: user_id.into(),
+                role: common::peer::PeerRole::default(),
                 zone,
                 endpoint: local.to_string(),
+                capabilities: Vec::new(),
                 incarnation: Uuid::new_v4(),
                 registered_at_ms: 0,
+                seq: 0,
+                lease_ms: common::peer::DEFAULT_PRESENCE_LEASE_MS,
+                expires_at_ms: 0,
             }),
             cfg,
             resolver,
@@ -468,14 +473,64 @@ impl Peer {
         self.inner.record.lock().unwrap().endpoint = endpoint.into();
     }
 
+    /// Configures role, capabilities, and optional lease duration before registering.
+    pub fn configure_presence(
+        &self,
+        role: common::peer::PeerRole,
+        capabilities: Vec<String>,
+        lease_ms: Option<u64>,
+    ) {
+        let mut r = self.inner.record.lock().unwrap();
+        r.role = role;
+        r.capabilities = capabilities;
+        if let Some(ms) = lease_ms {
+            r.lease_ms = ms;
+        }
+    }
+
     /// Publishes this peer's record; a newer registration replaces an older one.
     pub async fn register(&self) -> anyhow::Result<()> {
         let record = {
             let mut r = self.inner.record.lock().unwrap();
-            r.registered_at_ms = common::unix_ms();
+            if r.registered_at_ms == 0 {
+                r.registered_at_ms = common::unix_ms();
+            }
+            r.seq = r.seq.saturating_add(1);
+            r.expires_at_ms = 0;
             r.clone()
         };
         self.inner.resolver.register(record).await
+    }
+
+    /// Sends a presence heartbeat to refresh the lease (and optionally move to a new zone).
+    pub async fn heartbeat(&self, new_zone: Option<common::ZoneId>) -> anyhow::Result<bool> {
+        let (user_id, incarnation, seq, lease_ms) = {
+            let mut r = self.inner.record.lock().unwrap();
+            r.seq = r.seq.saturating_add(1);
+            if let Some(z) = new_zone {
+                r.zone = z;
+            }
+            (r.user_id.clone(), r.incarnation, r.seq, r.lease_ms)
+        };
+        let (accepted, expires_at_ms) = self
+            .inner
+            .resolver
+            .heartbeat(user_id, incarnation, seq, new_zone, lease_ms)
+            .await?;
+        if accepted {
+            self.inner.record.lock().unwrap().expires_at_ms = expires_at_ms;
+        }
+        Ok(accepted)
+    }
+
+    /// Queries online peers matching optional zone, capability, and role filters.
+    pub async fn query_peers(
+        &self,
+        zone: Option<common::ZoneId>,
+        capability: Option<String>,
+        role: Option<common::peer::PeerRole>,
+    ) -> anyhow::Result<Vec<PeerRecord>> {
+        self.inner.resolver.query(zone, capability, role).await
     }
 
     pub fn stats(&self) -> PeerStats {

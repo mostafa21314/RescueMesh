@@ -4,6 +4,7 @@
 
 use crate::allocation::Allocator;
 use crate::campus::Campus;
+use crate::discovery::{DiscoveryTable, RegisterOutcome};
 use crate::election::{self, Action, Bid, Core, Outcome, Record};
 use crate::ledger::Ledger;
 use crate::load::LoadMonitor;
@@ -62,6 +63,7 @@ struct State {
     muted_at: Option<Instant>,
     recovery_epoch: Epoch,
     tables: Tables,
+    discovery: DiscoveryTable,
     core: Core,
     /// The connection each request last arrived on; the node answers there
     /// when it finishes the request, including after a takeover.
@@ -137,6 +139,18 @@ impl NodeHandle {
 
     pub fn ledger_snapshot(&self, now_ms: u64) -> crate::ledger::Snapshot {
         self.shared.ledger.lock().unwrap().snapshot(now_ms)
+    }
+
+    pub fn discovery_snapshot(
+        &self,
+        now_ms: u64,
+    ) -> BTreeMap<common::peer::UserId, common::peer::PeerRecord> {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .discovery
+            .snapshot(now_ms)
     }
 
     /// Diagnostic: this node's view of one request (for test failure output).
@@ -250,6 +264,7 @@ pub async fn start_with_listener(
             muted_at: None,
             recovery_epoch: 0,
             tables: Tables::default(),
+            discovery: DiscoveryTable::new(),
             core,
             reply_to: HashMap::new(),
             inflight: HashSet::new(),
@@ -587,6 +602,9 @@ async fn recover(shared: Arc<Shared>, cause: Cause) {
                 })
                 .collect();
             report.new_results += st.tables.merge_recovery(records, now).stored;
+            if !snap.presence.is_empty() {
+                st.discovery.merge_many(snap.presence, unix_ms());
+            }
         }
         report.new_results += st.recovery_inserted;
         st.recovery_inserted = 0;
@@ -609,6 +627,15 @@ async fn recover(shared: Arc<Shared>, cause: Cause) {
         st.phase = NodePhase::Ready;
         st.has_been_ready = true;
         shared.peers.resume();
+        let local_presence = st.discovery.active_records(unix_ms());
+        if !local_presence.is_empty() {
+            for chunk in local_presence.chunks(64) {
+                shared.peers.broadcast(Message::ReplicatePresence {
+                    origin: shared.cfg.node_id,
+                    records: chunk.to_vec(),
+                });
+            }
+        }
         // Also publish retained results that may have completed just before
         // the outage without reaching a survivor.
         let mut published = HashMap::<NodeId, usize>::new();
@@ -688,7 +715,8 @@ fn serve_snapshot(shared: &Shared, node_id: NodeId, since_ms: Option<u64>, reply
         let _ = reply.send(Message::RecoveryUnavailable {
             node_id: shared.cfg.node_id,
             phase: st.phase,
-            has_state: st.has_been_ready && st.tables.len() != (0, 0),
+            has_state: st.has_been_ready
+                && (st.tables.len() != (0, 0) || st.discovery.len(unix_ms()) > 0),
         });
         return;
     }
@@ -707,6 +735,7 @@ fn serve_snapshot(shared: &Shared, node_id: NodeId, since_ms: Option<u64>, reply
             for chunk in records.chunks(64) {
                 let _ = reply.send(Message::RecoveryChunk {
                     records: chunk.to_vec(),
+                    presence: Vec::new(),
                 });
             }
             note(t, &mut max_hold);
@@ -731,11 +760,25 @@ fn serve_snapshot(shared: &Shared, node_id: NodeId, since_ms: Option<u64>, reply
                 note(t, &mut max_hold);
                 drop(st);
                 count += records.len();
-                let _ = reply.send(Message::RecoveryChunk { records });
+                let _ = reply.send(Message::RecoveryChunk {
+                    records,
+                    presence: Vec::new(),
+                });
             }
             count
         }
     };
+    // Send active Discovery/Presence records before the completion trailer.
+    let (st, t) = lock();
+    let presence_records = st.discovery.active_records(unix_ms());
+    note(t, &mut max_hold);
+    drop(st);
+    for chunk in presence_records.chunks(64) {
+        let _ = reply.send(Message::RecoveryChunk {
+            records: Vec::new(),
+            presence: chunk.to_vec(),
+        });
+    }
     // The role view is read last, so it is at least as new as the records.
     let (st, t) = lock();
     let _ = reply.send(Message::RecoveryComplete {
@@ -877,6 +920,7 @@ fn handle(shared: &Arc<Shared>, msg: Message, reply: &Reply) {
             msg,
             Message::Replicate { .. }
                 | Message::ReplicateBatch { .. }
+                | Message::ReplicatePresence { .. }
                 | Message::SyncRequest { .. }
                 | Message::ResultsDigestRequest { .. }
                 | Message::StatusRequest
@@ -933,6 +977,11 @@ fn handle(shared: &Arc<Shared>, msg: Message, reply: &Reply) {
                 .stats
                 .snapshot_lock_max_us
                 .fetch_max(held.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let presence = if st.phase == NodePhase::Ready {
+                st.discovery.active_records(unix_ms())
+            } else {
+                Vec::new()
+            };
             let _ = reply.send(Message::SyncReply(Box::new(SyncReply {
                 node_id: shared.cfg.node_id,
                 incarnation: shared.incarnation,
@@ -940,6 +989,7 @@ fn handle(shared: &Arc<Shared>, msg: Message, reply: &Reply) {
                 next_revision,
                 latest_revision,
                 records,
+                presence,
                 results_digest: st.tables.results_digest(),
                 epoch: st.core.epoch(),
                 server: st.core.server(),
@@ -1109,6 +1159,20 @@ fn handle(shared: &Arc<Shared>, msg: Message, reply: &Reply) {
             );
             run_actions(shared, st, acts);
         }
+        Message::ReplicatePresence { origin, records } => {
+            if origin != shared.cfg.node_id && !shared.cfg.peers.iter().any(|p| p.id == origin) {
+                return;
+            }
+            shared.peers.heard_from(origin);
+            let mut st = shared.state.lock().unwrap();
+            if st.phase == NodePhase::Muted {
+                return;
+            }
+            st.discovery.merge_many(records, unix_ms());
+        }
+        Message::Peer(peer_msg) => {
+            handle_peer_msg(shared, peer_msg, reply);
+        }
         Message::StatusRequest => {
             let _ = reply.send(Message::Status(Box::new(status(shared))));
         }
@@ -1117,6 +1181,94 @@ fn handle(shared: &Arc<Shared>, msg: Message, reply: &Reply) {
         }
         other => tracing::debug!(kind = other.kind(), "ignoring message not meant for a node"),
     }
+}
+
+fn handle_peer_msg(shared: &Arc<Shared>, msg: common::peer::PeerMsg, reply: &Reply) {
+    use common::peer::PeerMsg;
+
+    let now_ms = unix_ms();
+    let me = shared.cfg.node_id;
+    let mut st = shared.state.lock().unwrap();
+    if st.phase != NodePhase::Ready {
+        return;
+    }
+
+    let response = match msg {
+        PeerMsg::Register { record } => {
+            let user_id = record.user_id.clone();
+            if let RegisterOutcome::Applied(stored) = st.discovery.register(record, now_ms) {
+                shared.peers.broadcast(Message::ReplicatePresence {
+                    origin: me,
+                    records: vec![stored],
+                });
+            }
+            PeerMsg::Registered { user_id }
+        }
+        PeerMsg::Heartbeat {
+            user_id,
+            incarnation,
+            seq,
+            zone,
+            lease_ms,
+        } => {
+            if let Some(updated) =
+                st.discovery
+                    .heartbeat(&user_id, incarnation, seq, zone, lease_ms, now_ms)
+            {
+                let expires_at_ms = updated.expires_at_ms;
+                shared.peers.broadcast(Message::ReplicatePresence {
+                    origin: me,
+                    records: vec![updated],
+                });
+                PeerMsg::HeartbeatReply {
+                    user_id,
+                    accepted: true,
+                    expires_at_ms,
+                }
+            } else {
+                PeerMsg::HeartbeatReply {
+                    user_id,
+                    accepted: false,
+                    expires_at_ms: 0,
+                }
+            }
+        }
+        PeerMsg::Lookup { user_id } => PeerMsg::LookupReply {
+            record: st.discovery.lookup(&user_id, now_ms),
+        },
+        PeerMsg::Query {
+            zone,
+            capability,
+            role,
+        } => PeerMsg::QueryReply {
+            records: st
+                .discovery
+                .query(zone, capability.as_deref(), role, now_ms),
+        },
+        PeerMsg::Unregister {
+            user_id,
+            incarnation,
+            seq,
+        } => {
+            if let Some(tombstone) = st.discovery.unregister(&user_id, incarnation, seq, now_ms) {
+                shared.peers.broadcast(Message::ReplicatePresence {
+                    origin: me,
+                    records: vec![tombstone],
+                });
+                PeerMsg::Unregistered {
+                    user_id,
+                    removed: true,
+                }
+            } else {
+                PeerMsg::Unregistered {
+                    user_id,
+                    removed: false,
+                }
+            }
+        }
+        _ => return,
+    };
+    let _ = reply.send(Message::Peer(response));
 }
 
 fn on_submit(
@@ -1542,6 +1694,7 @@ async fn sweep_loop(shared: Arc<Shared>) {
         let mut guard = shared.state.lock().unwrap();
         let st = &mut *guard;
         st.tables.sweep(Instant::now(), ttl);
+        st.discovery.sweep(unix_ms());
         let tables = &st.tables;
         let now = Instant::now();
         let lease = Duration::from_millis(shared.cfg.scheduling.request_lease_ms);
@@ -1613,6 +1766,8 @@ fn status(shared: &Shared) -> NodeStatus {
         requests,
         results,
         results_digest: st.tables.results_digest(),
+        presence_count: st.discovery.len(unix_ms()),
+        presence_digest: st.discovery.digest(unix_ms()),
         queue_len: load.queued,
         running: load.running,
         pending_cost: load.pending_cost,
@@ -1667,5 +1822,6 @@ fn probe(shared: &Shared) -> NodeProbe {
         rss_bytes: shared.load.rss_bytes(),
         requests,
         results,
+        presence_count: st.discovery.len(unix_ms()),
     }
 }

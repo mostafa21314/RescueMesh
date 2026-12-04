@@ -19,19 +19,81 @@ pub type UserId = String;
 pub const DATAGRAM_MAGIC: &[u8; 4] = b"RMP1";
 /// Largest bare datagram (same bound as the `rr` transport's fragments).
 pub const MAX_DATAGRAM: usize = 1200;
+/// Default presence lease duration (15 s) if a client does not specify one.
+pub const DEFAULT_PRESENCE_LEASE_MS: u64 = 15_000;
+/// Upper bound on a presence lease (120 s) so stale entries always expire.
+pub const MAX_PRESENCE_LEASE_MS: u64 = 120_000;
 
-/// A user's presence entry as the Discovery Service returns it.
+fn default_lease_ms() -> u64 {
+    DEFAULT_PRESENCE_LEASE_MS
+}
+
+/// Campus role advertised in a user's presence record.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerRole {
+    #[default]
+    Client,
+    Responder,
+    Provider,
+}
+
+/// A user's presence entry as the Discovery Service stores and returns it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerRecord {
     pub user_id: UserId,
+    #[serde(default)]
+    pub role: PeerRole,
     pub zone: ZoneId,
     /// `ip:port` other peers send to.
     pub endpoint: String,
+    /// Advertised capabilities/resources (e.g. `"medical"`, `"generator"`).
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     /// New on every process start: tells a restarted peer from its old self.
     pub incarnation: Uuid,
     /// Registration time on the user's own clock; the directory keeps the
     /// newest registration of a user.
     pub registered_at_ms: u64,
+    /// Client-monotonic sequence number within `incarnation`, incremented on
+    /// every registration, heartbeat, or zone move.
+    #[serde(default)]
+    pub seq: u64,
+    /// Requested lease duration in milliseconds.
+    #[serde(default = "default_lease_ms")]
+    pub lease_ms: u64,
+    /// Authoritative lease expiration timestamp (Unix ms), stamped on acceptance
+    /// and preserved through replication and recovery.
+    #[serde(default)]
+    pub expires_at_ms: u64,
+}
+
+impl PeerRecord {
+    /// Total ordering key used by the replicated Discovery Service to merge
+    /// concurrent, delayed, or reordered updates deterministically.
+    pub fn version_key(&self) -> (u64, Uuid, u64, u64) {
+        (
+            self.registered_at_ms,
+            self.incarnation,
+            self.seq,
+            self.expires_at_ms,
+        )
+    }
+
+    /// True if `self` strictly supersedes `other`.
+    pub fn is_newer_than(&self, other: &PeerRecord) -> bool {
+        self.version_key() > other.version_key()
+    }
+
+    /// True if `self` represents the same logical client update as `other`
+    /// (same registration timestamp, incarnation, and sequence number).
+    pub fn same_update(&self, other: &PeerRecord) -> bool {
+        self.registered_at_ms == other.registered_at_ms
+            && self.incarnation == other.incarnation
+            && self.seq == other.seq
+    }
 }
 
 /// What the receiving peer is asked to acknowledge (docs/p2p.md, P3).
@@ -118,9 +180,41 @@ pub enum PeerMsg {
     /// Peer → directory. Replaces an older registration of the same user.
     Register { record: PeerRecord },
     Registered { user_id: UserId },
+    /// Peer → directory: refresh presence lease (and optionally move zone).
+    Heartbeat {
+        user_id: UserId,
+        incarnation: Uuid,
+        seq: u64,
+        #[serde(default)]
+        zone: Option<ZoneId>,
+        #[serde(default = "default_lease_ms")]
+        lease_ms: u64,
+    },
+    HeartbeatReply {
+        user_id: UserId,
+        accepted: bool,
+        expires_at_ms: u64,
+    },
     /// Peer → directory.
     Lookup { user_id: UserId },
     LookupReply { record: Option<PeerRecord> },
+    /// Peer → directory: list online users matching optional filters.
+    Query {
+        #[serde(default)]
+        zone: Option<ZoneId>,
+        #[serde(default)]
+        capability: Option<String>,
+        #[serde(default)]
+        role: Option<PeerRole>,
+    },
+    QueryReply { records: Vec<PeerRecord> },
+    /// Peer → directory: voluntary sign-off.
+    Unregister {
+        user_id: UserId,
+        incarnation: Uuid,
+        seq: u64,
+    },
+    Unregistered { user_id: UserId, removed: bool },
     /// Peer → cloud, after a direct send failed (decision P6, `cloud-relay`):
     /// the cloud looks the addressee up and delivers the message itself.
     Forward(Envelope),

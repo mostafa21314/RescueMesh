@@ -15,12 +15,13 @@
 //! "cloud" of decision P6's `cloud-relay`: it delivers a `Forward`ed message
 //! itself, as a bare datagram, and counts the bytes it carried.
 
-use common::peer::{AckRequest, Envelope, PeerMsg, PeerRecord, UserId};
+use common::model::ZoneId;
+use common::peer::{AckRequest, Envelope, PeerMsg, PeerRecord, PeerRole, UserId};
 use common::rr::{read_frame, write_frame, Listener, Stream};
 use common::Message;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -168,7 +169,7 @@ impl DirectoryServer {
 
 /// Keeps the newer of two registrations of one user.
 pub fn newer(old: &PeerRecord, new: &PeerRecord) -> bool {
-    (new.registered_at_ms, new.incarnation) >= (old.registered_at_ms, old.incarnation)
+    new.is_newer_than(old) || new.same_update(old)
 }
 
 async fn serve(
@@ -216,29 +217,52 @@ async fn serve(
     }
 }
 
-/// One cached `rr` session to the directory; requests on it are serialized.
+/// One cached `rr` session to the replicated Discovery Service (or stand-in
+/// directory). Supports multiple cloud node addresses with transparent failover.
 pub struct DirectoryClient {
-    addr: String,
-    conn: tokio::sync::Mutex<Option<Stream>>,
+    addrs: Vec<String>,
+    current: AtomicUsize,
+    conn: tokio::sync::Mutex<Option<(usize, Stream)>>,
 }
 
 impl DirectoryClient {
     pub fn new(addr: impl Into<String>) -> Self {
+        Self::cluster(vec![addr.into()])
+    }
+
+    /// Connects transparently to any reachable node in a 3-node cloud cluster.
+    pub fn cluster(addrs: Vec<String>) -> Self {
+        assert!(!addrs.is_empty(), "DirectoryClient requires at least one address");
         Self {
-            addr: addr.into(),
+            addrs,
+            current: AtomicUsize::new(0),
             conn: tokio::sync::Mutex::new(None),
         }
     }
 
-    async fn request(&self, msg: PeerMsg) -> anyhow::Result<PeerMsg> {
+    pub async fn request(&self, msg: PeerMsg) -> anyhow::Result<PeerMsg> {
         let mut conn = self.conn.lock().await;
-        // A cached session may have been closed by the server: retry once fresh.
-        for _ in 0..2 {
-            let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-                if conn.is_none() {
-                    *conn = Some(Stream::connect(&self.addr).await?);
+        let is_forward = matches!(msg, PeerMsg::Forward(_));
+        let per_try = if !is_forward && self.addrs.len() > 1 {
+            Duration::from_millis(800)
+        } else {
+            REQUEST_TIMEOUT
+        };
+        // Try each node in the cluster; for a single address, retry once fresh
+        // in case a cached session was closed by the server.
+        let attempts = if self.addrs.len() == 1 {
+            2
+        } else {
+            self.addrs.len() * 2
+        };
+        let mut idx = self.current.load(Ordering::Relaxed) % self.addrs.len();
+        for _ in 0..attempts {
+            let addr = &self.addrs[idx];
+            let result = tokio::time::timeout(per_try, async {
+                if !matches!(conn.as_ref(), Some((i, _)) if *i == idx) {
+                    *conn = Some((idx, Stream::connect(addr).await?));
                 }
-                let s = conn.as_mut().unwrap();
+                let (_, s) = conn.as_mut().unwrap();
                 write_frame(s, &Message::Peer(msg.clone())).await?;
                 match read_frame(s).await? {
                     Some((Message::Peer(reply), _)) => Ok(reply),
@@ -247,11 +271,17 @@ impl DirectoryClient {
             })
             .await;
             match result {
-                Ok(Ok(reply)) => return Ok(reply),
-                _ => *conn = None,
+                Ok(Ok(reply)) => {
+                    self.current.store(idx, Ordering::Relaxed);
+                    return Ok(reply);
+                }
+                _ => {
+                    *conn = None;
+                    idx = (idx + 1) % self.addrs.len();
+                }
             }
         }
-        anyhow::bail!("directory {} unreachable", self.addr)
+        anyhow::bail!("directory {:?} unreachable", self.addrs)
     }
 }
 
@@ -271,6 +301,11 @@ impl Resolver {
         Resolver::Directory(DirectoryClient::new(addr))
     }
 
+    /// Resolves against the replicated Discovery Service running on the cloud cluster.
+    pub fn cluster(addrs: Vec<String>) -> Self {
+        Resolver::Directory(DirectoryClient::cluster(addrs))
+    }
+
     pub async fn lookup(&self, user: &str) -> anyhow::Result<Option<PeerRecord>> {
         match self {
             Resolver::Static(t) => Ok(t.lock().unwrap().get(user).cloned()),
@@ -281,6 +316,113 @@ impl Resolver {
                 .await?
             {
                 PeerMsg::LookupReply { record } => Ok(record),
+                other => anyhow::bail!("unexpected directory reply {other:?}"),
+            },
+        }
+    }
+
+    /// Queries online users, optionally filtered by logical zone, capability, and/or role.
+    pub async fn query(
+        &self,
+        zone: Option<ZoneId>,
+        capability: Option<String>,
+        role: Option<PeerRole>,
+    ) -> anyhow::Result<Vec<PeerRecord>> {
+        match self {
+            Resolver::Static(t) => {
+                let mut out: Vec<PeerRecord> = t
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|r| zone.is_none_or(|z| r.zone == z))
+                    .filter(|r| {
+                        capability
+                            .as_deref()
+                            .is_none_or(|c| r.capabilities.iter().any(|x| x == c))
+                    })
+                    .filter(|r| role.is_none_or(|want| r.role == want))
+                    .cloned()
+                    .collect();
+                out.sort_by(|a, b| a.user_id.cmp(&b.user_id));
+                Ok(out)
+            }
+            Resolver::Directory(d) => match d
+                .request(PeerMsg::Query {
+                    zone,
+                    capability,
+                    role,
+                })
+                .await?
+            {
+                PeerMsg::QueryReply { records } => Ok(records),
+                other => anyhow::bail!("unexpected directory reply {other:?}"),
+            },
+        }
+    }
+
+    /// Sends a presence lease heartbeat (and optional zone move) to the Discovery Service.
+    pub async fn heartbeat(
+        &self,
+        user_id: UserId,
+        incarnation: Uuid,
+        seq: u64,
+        zone: Option<ZoneId>,
+        lease_ms: u64,
+    ) -> anyhow::Result<(bool, u64)> {
+        match self {
+            Resolver::Static(t) => {
+                let mut map = t.lock().unwrap();
+                if let Some(r) = map.get_mut(&user_id) {
+                    if r.incarnation == incarnation && seq > r.seq {
+                        r.seq = seq;
+                        if let Some(z) = zone {
+                            r.zone = z;
+                        }
+                        r.lease_ms = lease_ms;
+                        r.expires_at_ms = common::unix_ms().saturating_add(lease_ms);
+                        return Ok((true, r.expires_at_ms));
+                    }
+                }
+                Ok((false, 0))
+            }
+            Resolver::Directory(d) => match d
+                .request(PeerMsg::Heartbeat {
+                    user_id,
+                    incarnation,
+                    seq,
+                    zone,
+                    lease_ms,
+                })
+                .await?
+            {
+                PeerMsg::HeartbeatReply {
+                    accepted,
+                    expires_at_ms,
+                    ..
+                } => Ok((accepted, expires_at_ms)),
+                other => anyhow::bail!("unexpected directory reply {other:?}"),
+            },
+        }
+    }
+
+    /// Gracefully unregisters a user from the Discovery Service.
+    pub async fn unregister(
+        &self,
+        user_id: UserId,
+        incarnation: Uuid,
+        seq: u64,
+    ) -> anyhow::Result<bool> {
+        match self {
+            Resolver::Static(t) => Ok(t.lock().unwrap().remove(&user_id).is_some()),
+            Resolver::Directory(d) => match d
+                .request(PeerMsg::Unregister {
+                    user_id,
+                    incarnation,
+                    seq,
+                })
+                .await?
+            {
+                PeerMsg::Unregistered { removed, .. } => Ok(removed),
                 other => anyhow::bail!("unexpected directory reply {other:?}"),
             },
         }

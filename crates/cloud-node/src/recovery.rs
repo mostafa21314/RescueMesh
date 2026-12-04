@@ -13,6 +13,7 @@ pub(crate) const STARTUP_PROBE: Duration = Duration::from_millis(300);
 pub(crate) struct Snapshot {
     pub peer: NodeId,
     pub records: Vec<RecoveryRecord>,
+    pub presence: Vec<common::peer::PeerRecord>,
     pub epoch: Epoch,
     pub server: Option<NodeId>,
     pub electing: bool,
@@ -46,16 +47,19 @@ pub(crate) async fn fetch(
         )
         .await?;
         let mut received = Vec::new();
+        let mut received_presence = Vec::new();
         let mut bytes = 0u64;
         loop {
             match read_frame(&mut stream).await? {
-                Some((Message::RecoveryChunk { records }, n)) => {
+                Some((Message::RecoveryChunk { records, presence }, n)) => {
                     anyhow::ensure!(
-                        received.len() + records.len() <= MAX_RECORDS,
+                        received.len() + records.len() <= MAX_RECORDS
+                            && received_presence.len() + presence.len() <= MAX_RECORDS,
                         "snapshot too large"
                     );
                     bytes += n as u64;
                     received.extend(records);
+                    received_presence.extend(presence);
                 }
                 Some((
                     Message::RecoveryComplete {
@@ -74,6 +78,7 @@ pub(crate) async fn fetch(
                     return Ok(Fetched::Snapshot(Snapshot {
                         peer: expected,
                         records: received,
+                        presence: received_presence,
                         epoch,
                         server,
                         electing,
@@ -113,7 +118,9 @@ pub(crate) async fn probe(addr: &str) -> anyhow::Result<NodeProbe> {
 /// that has seen an election or a request, or a peer recovering from one.
 pub(crate) fn has_history(p: &NodeProbe) -> bool {
     match p.phase {
-        NodePhase::Ready => p.epoch > 0 || p.requests > 0 || p.results > 0,
+        NodePhase::Ready => {
+            p.epoch > 0 || p.requests > 0 || p.results > 0 || p.presence_count > 0
+        }
         NodePhase::Recovering => true,
         NodePhase::Muted | NodePhase::Starting => false,
     }

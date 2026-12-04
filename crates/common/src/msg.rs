@@ -101,6 +101,8 @@ pub struct SyncReply {
     pub next_revision: u64,
     pub latest_revision: u64,
     pub records: Vec<RecoveryRecord>,
+    #[serde(default)]
+    pub presence: Vec<crate::peer::PeerRecord>,
     pub results_digest: u64,
     pub epoch: Epoch,
     pub server: Option<NodeId>,
@@ -176,6 +178,11 @@ pub enum Message {
     /// Bounded replication batch on a separate link from election traffic.
     ReplicateBatch {
         records: Vec<RecoveryRecord>,
+    },
+    /// Replicated Discovery/Presence updates between cloud peers.
+    ReplicatePresence {
+        origin: NodeId,
+        records: Vec<crate::peer::PeerRecord>,
     },
     /// At most 64 ElectBid messages, and no nested/control operations.
     ElectBidBatch {
@@ -254,6 +261,8 @@ pub enum Message {
     },
     RecoveryChunk {
         records: Vec<RecoveryRecord>,
+        #[serde(default)]
+        presence: Vec<crate::peer::PeerRecord>,
     },
     RecoveryComplete {
         node_id: NodeId,
@@ -295,6 +304,7 @@ impl Message {
             Message::PlanResponse { .. } => "PlanResponse",
             Message::Replicate { .. } => "Replicate",
             Message::ReplicateBatch { .. } => "ReplicateBatch",
+            Message::ReplicatePresence { .. } => "ReplicatePresence",
             Message::SyncRequest { .. } => "SyncRequest",
             Message::SyncReply(_) => "SyncReply",
             Message::ResultsDigestRequest { .. } => "ResultsDigestRequest",
@@ -379,6 +389,12 @@ pub struct NodeStatus {
     /// Order-independent fingerprint of the results table; equal tables give
     /// equal digests.
     pub results_digest: u64,
+    /// Active presence records in the replicated Discovery Service and their
+    /// order-independent fingerprint.
+    #[serde(default)]
+    pub presence_count: usize,
+    #[serde(default)]
+    pub presence_digest: u64,
     pub queue_len: usize,
     pub running: usize,
     pub pending_cost: u64,
@@ -431,6 +447,8 @@ pub struct NodeProbe {
     pub rss_bytes: u64,
     pub requests: usize,
     pub results: usize,
+    #[serde(default)]
+    pub presence_count: usize,
 }
 
 #[cfg(test)]
@@ -470,6 +488,8 @@ mod tests {
             requests: 3,
             results: 3,
             results_digest: 99,
+            presence_count: 0,
+            presence_digest: 0,
             queue_len: 0,
             running: 0,
             pending_cost: 0,

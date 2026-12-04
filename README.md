@@ -4,6 +4,10 @@
 gating](docs/allocation-v3.md) fix cross-node resource double booking. Rebuild
 all six PCs and rerun smoke/pilot tests in new result directories.
 
+**Phase 2, replicated Discovery/Presence Service:** co-located across the three
+`cloud-node` peers with lease/heartbeat expiry, zone/capability/role queries,
+transparent 3-node failover, and state recovery in [docs/discovery.md](docs/discovery.md).
+
 **Phase 2, direct P2P after discovery:** peers send incident summaries, offers and
 assignment updates straight to each other; seven design decisions, each implemented
 both ways and measured over 350 runs, in [docs/p2p.md](docs/p2p.md)

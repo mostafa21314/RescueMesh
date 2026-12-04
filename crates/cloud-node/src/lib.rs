@@ -13,6 +13,7 @@
 //! * `node`      – listener, request handling, replication
 
 pub mod campus;
+pub mod discovery;
 pub mod election;
 pub mod graph;
 pub mod hungarian;

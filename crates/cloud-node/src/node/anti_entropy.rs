@@ -62,6 +62,9 @@ fn install(shared: &Arc<Shared>, peer: NodeId, reply: &SyncReply) -> bool {
     if st.phase == NodePhase::Muted {
         return false;
     }
+    if !reply.presence.is_empty() {
+        st.discovery.merge_many(reply.presence.clone(), unix_ms());
+    }
     if st.phase == NodePhase::Ready
         && !reply.electing
         && reply.server.is_none_or(|id| {
@@ -151,6 +154,7 @@ pub(super) async fn fetch(
                 return Ok(Fetched::Snapshot(Snapshot {
                     peer: peer.id,
                     records,
+                    presence: reply.presence,
                     epoch: reply.epoch,
                     server: reply.server,
                     electing: reply.electing,

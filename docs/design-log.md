@@ -827,3 +827,38 @@ TURN-like alternative. Limitation recorded in p2p.md.
 
 The P2P layer resolves endpoints through a stand-in directory with the Discovery
 Service's `Register` / `Lookup` contract until the replicated service is merged.
+
+## Phase 2: replicated Discovery/Presence Service (D54–D58)
+
+Full protocol, edge-case handling, and test coverage: [discovery.md](discovery.md).
+
+### D54. Co-locate Discovery inside `cloud-node` over `common::rr` (decided)
+Alternatives: separate 3-node discovery cluster; co-located service inside the existing
+3-node `cloud-node` binary reusing `PeerLinks`, `NodePhase`, snapshot recovery, and
+anti-entropy. Co-locating avoids duplicating membership, fault injection, and recovery
+plumbing while keeping the same 3 server processes required by the 6-PC lab setup.
+
+### D55. Deterministic LWW-Register CRDT ordering for presence merges (decided)
+Order records by `(registered_at_ms, incarnation, seq, expires_at_ms)`. Within an
+incarnation, client-monotonic `seq` orders heartbeats and zone moves without relying on
+wall-clock precision; across restarts, `(registered_at_ms, incarnation)` selects the
+newest process. Equal logical updates are idempotent no-ops; tombstones
+(`expires_at_ms = 0`) propagate graceful unregisters cleanly.
+
+### D56. Authoritative lease expiry stamped on acceptance + read-time filtering (decided)
+The accepting cloud node clamps `lease_ms` (default 15 s, max 120 s) and stamps
+`expires_at_ms` once, preserving it through replication and recovery (same pattern as
+`retained_until_ms` in Phase 1). Reads filter `expires_at_ms <= now_ms` immediately so
+expired peers are never returned between 1 s `sweep_loop` ticks.
+
+### D57. Any-node writes with async push replication + pull recovery (decided)
+Alternatives: leader-only writes via Phase 1 election; client fan-out to all 3 nodes;
+any-ready-node write with async `ReplicatePresence` broadcast plus snapshot recovery
+and anti-entropy. Any-node writes decouple discovery availability from incident-planner
+elections and keep client failover simple (`DirectoryClient` rotates across all 3 cloud
+addresses on timeout/failure).
+
+### D58. Secondary zone and capability indexes + O(1) XOR digest (decided)
+`DiscoveryTable` maintains `by_zone` and `by_capability` indexes updated atomically on
+zone moves and expiry sweeps, plus an incrementally maintained `fnv1a` XOR digest
+(`presence_digest` in `NodeStatus`) so 3-node convergence can be verified directly.
