@@ -341,3 +341,22 @@ async fn a_destination_that_comes_back_gets_its_updates_on_the_next_retry() {
     eventually("queue empty", || off.queued() == 0).await;
     assert!(off.stats().flushes >= 1);
 }
+
+#[tokio::test]
+async fn an_interceptor_sees_messages_first_and_can_consume_them() {
+    let resolver = Arc::new(Resolver::fixed([]));
+    let alice = peer("alice", &resolver).await;
+    let (h, got) = counting();
+    let bob = peer_with("bob", &resolver, h).await;
+    let seen = Arc::new(AtomicUsize::new(0));
+    let s = seen.clone();
+    bob.set_interceptor(Some(Arc::new(move |env: &Envelope| {
+        s.fetch_add(1, Ordering::SeqCst);
+        env.payload == note("mine")
+    })));
+    alice.send("bob", note("mine")).await.unwrap();
+    alice.send("bob", note("yours")).await.unwrap();
+    eventually("both seen", || seen.load(Ordering::SeqCst) == 2).await;
+    eventually("one passed on", || got.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(bob.stats().delivered, 2);
+}

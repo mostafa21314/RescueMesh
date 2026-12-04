@@ -256,6 +256,11 @@ pub struct Delivery {
 /// synchronized clocks).
 pub type Handler = Arc<dyn Fn(&Envelope, u64) + Send + Sync>;
 
+/// Sees every delivered message before the handler; returning `true`
+/// consumes it (the handler does not get it). Set after binding, by a layer
+/// that wraps the peer (the offline layer: catch-up requests and replies).
+pub type Interceptor = Arc<dyn Fn(&Envelope) -> bool + Send + Sync>;
+
 pub fn unix_us() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -371,6 +376,7 @@ struct Inner {
     cfg: P2pConfig,
     resolver: Arc<Resolver>,
     handler: Handler,
+    interceptor: Mutex<Option<Interceptor>>,
     seen: Mutex<Seen>,
     stats: Mutex<PeerStats>,
     endpoint: Option<Arc<Endpoint>>,
@@ -438,6 +444,7 @@ impl Peer {
             cfg,
             resolver,
             handler,
+            interceptor: Mutex::new(None),
             seen: Mutex::new(Seen {
                 ids: HashSet::new(),
                 order: VecDeque::new(),
@@ -503,6 +510,12 @@ impl Peer {
     /// while set, every send and every directory request fails at once, as
     /// on a dead link. Used by the offline layer's `disconnect` (demo,
     /// tests, experiments).
+    /// Installs (or removes) the [`Interceptor`]: it sees each delivered
+    /// message (once, after duplicate suppression) before the handler.
+    pub fn set_interceptor(&self, interceptor: Option<Interceptor>) {
+        *self.inner.interceptor.lock().unwrap() = interceptor;
+    }
+
     pub fn set_offline(&self, offline: bool) {
         self.inner.offline.store(offline, Ordering::SeqCst);
     }
@@ -918,7 +931,10 @@ impl Inner {
         }
         if self.seen.lock().unwrap().insert(env.msg_id) {
             self.stats.lock().unwrap().delivered += 1;
-            (self.handler)(env, unix_us().saturating_sub(env.sent_at_us));
+            let interceptor = self.interceptor.lock().unwrap().clone();
+            if !interceptor.is_some_and(|i| i(env)) {
+                (self.handler)(env, unix_us().saturating_sub(env.sent_at_us));
+            }
         } else {
             self.stats.lock().unwrap().duplicates += 1;
         }
