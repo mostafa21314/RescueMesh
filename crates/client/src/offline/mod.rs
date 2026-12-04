@@ -26,14 +26,20 @@
 //! that still does not answer go back to the queue. While online, the queue
 //! is also retried every `retry_every`, for destinations that were away and
 //! have come back.
+//!
+//! Incident reports for the cloud follow the same policy
+//! ([`Offline::submit_incident`]): kept while the cloud is unreachable and
+//! resubmitted under the **same request id**, so the cloud plans each
+//! incident at most once (it answers a repeated id from its results table).
 
 pub mod link;
 pub mod queue;
 
 use crate::p2p::dissem::Disseminator;
 use crate::p2p::{Delivery, Peer, SendError};
-use crate::Client;
+use crate::{Client, Outcome};
 use common::peer::PeerPayload;
+use common::{Incident, RequestId};
 use link::{Change, Link, LinkState};
 use queue::{Entry, Limits, Pending, PendingQueue, QueueStats};
 use tokio::task::JoinSet;
@@ -81,6 +87,18 @@ pub enum Sent {
     Dropped(Option<SendError>),
 }
 
+/// What [`Offline::submit_incident`] did with a report.
+#[derive(Clone, Debug)]
+pub enum Submitted {
+    /// The cloud answered with a plan now.
+    Planned(Outcome),
+    /// Kept for resubmission under this id (the plan arrives after
+    /// reconnection; see [`Offline::take_late_plans`]).
+    Queued(RequestId),
+    /// Not kept: already expired, or no cloud client is attached.
+    Dropped,
+}
+
 /// Failures a later attempt can fix: the destination (or the directory, or
 /// this user's own network) did not answer, or the destination is not
 /// registered right now (its lease ran out while it was away). A refusal by
@@ -119,6 +137,8 @@ pub struct OfflineStats {
     pub failed_from_queue: u64,
     /// Duration of the last flush, ms.
     pub last_flush_ms: u64,
+    /// Incident reports planned only after a resubmission from the queue.
+    pub late_plans: u64,
 }
 
 pub struct Offline {
@@ -136,6 +156,8 @@ pub struct Offline {
     dissem: Mutex<Option<Weak<Disseminator>>>,
     /// A flush is running.
     flushing: AtomicBool,
+    /// Plans for queued incident reports, received during flushes.
+    late_plans: Mutex<Vec<Outcome>>,
     tasks: Mutex<Vec<AbortHandle>>,
 }
 
@@ -166,6 +188,7 @@ impl Offline {
             queue: Mutex::new(PendingQueue::with_limits(limits)),
             dissem: Mutex::new(None),
             flushing: AtomicBool::new(false),
+            late_plans: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
         });
         let weak = Arc::downgrade(&o);
@@ -239,6 +262,37 @@ impl Offline {
             }),
             Err(e) => Sent::Dropped(Some(e)),
         }
+    }
+
+    /// Reports an incident to the cloud. While offline, or when the cloud
+    /// does not answer within the client's attempts, the report is kept and
+    /// resubmitted under the same request id after reconnection.
+    pub async fn submit_incident(&self, incident: Incident, complexity: u32) -> Submitted {
+        let Some(client) = self.client.lock().unwrap().clone() else {
+            return Submitted::Dropped;
+        };
+        let request_id = client.next_request_id();
+        if self.is_online() {
+            let outcome = client
+                .submit_with_id(request_id, incident.clone(), complexity)
+                .await;
+            if outcome.answered() {
+                return Submitted::Planned(outcome);
+            }
+        }
+        match self.enqueue(Pending::Incident {
+            request_id,
+            incident,
+            complexity,
+        }) {
+            Sent::Queued => Submitted::Queued(request_id),
+            _ => Submitted::Dropped,
+        }
+    }
+
+    /// Plans that arrived for queued incident reports since the last call.
+    pub fn take_late_plans(&self) -> Vec<Outcome> {
+        std::mem::take(&mut *self.late_plans.lock().unwrap())
     }
 
     fn enqueue(&self, pending: Pending) -> Sent {
@@ -423,6 +477,30 @@ impl Offline {
         delivered
     }
 
+    /// Resubmits a kept incident report under its original id.
+    async fn resubmit(
+        &self,
+        request_id: RequestId,
+        incident: &Incident,
+        complexity: u32,
+    ) -> Result<(), SendError> {
+        let Some(client) = self.client.lock().unwrap().clone() else {
+            return Err(SendError::Unreachable);
+        };
+        let outcome = client
+            .submit_with_id(request_id, incident.clone(), complexity)
+            .await;
+        if !outcome.answered() {
+            return Err(SendError::Unreachable);
+        }
+        self.stats.lock().unwrap().late_plans += 1;
+        let mut plans = self.late_plans.lock().unwrap();
+        if plans.len() < 1_024 {
+            plans.push(outcome);
+        }
+        Ok(())
+    }
+
     /// Sends one destination's entries in order; at the first one that
     /// cannot be delivered yet, it and the rest go back to the queue.
     async fn deliver_in_order(&self, list: Vec<Entry>) -> usize {
@@ -435,8 +513,11 @@ impl Offline {
                     .send_with_ttl(to, payload.clone(), *ttl)
                     .await
                     .map(|_| ()),
-                // Incident reports are resubmitted by a later step.
-                Pending::Incident { .. } => Err(SendError::Unreachable),
+                Pending::Incident {
+                    request_id,
+                    incident,
+                    complexity,
+                } => self.resubmit(*request_id, incident, *complexity).await,
             };
             match result {
                 Ok(()) => delivered += 1,
