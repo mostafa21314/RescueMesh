@@ -4,6 +4,8 @@
 //! the user's presence in the Discovery Service alive with periodic
 //! heartbeats, and registers again when the lease has run out.
 
+pub mod link;
+
 use crate::p2p::Peer;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
