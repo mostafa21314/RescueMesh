@@ -18,6 +18,12 @@
 //! peer" that retains it for later delivery. Disseminated copies that the
 //! dissemination layer could not hand on reach the same queue through its
 //! `on_undeliverable` hook ([`Offline::attach_dissem`]).
+//!
+//! **Reconnection.** At the first answered heartbeat after being offline the
+//! user registers again if its lease ran out, then [`Offline::flush`]
+//! empties the queue: expired entries are dropped, the rest are sent in
+//! their original order, destinations in parallel. Entries for a destination
+//! that still does not answer go back to the queue.
 
 pub mod link;
 pub mod queue;
@@ -27,8 +33,12 @@ use crate::p2p::{Delivery, Peer, SendError};
 use crate::Client;
 use common::peer::PeerPayload;
 use link::{Change, Link, LinkState};
-use queue::{Limits, Pending, PendingQueue, QueueStats};
+use queue::{Entry, Limits, Pending, PendingQueue, QueueStats};
+use tokio::task::JoinSet;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -96,6 +106,14 @@ pub struct OfflineStats {
     /// How long the last disconnection lasted, from the first missed
     /// heartbeat to the first answer.
     pub last_offline_for_ms: u64,
+    /// Times the queue was emptied (on reconnection).
+    pub flushes: u64,
+    /// Queued updates delivered by a flush.
+    pub delivered_from_queue: u64,
+    /// Queued updates that failed for good during a flush (not retryable).
+    pub failed_from_queue: u64,
+    /// Duration of the last flush, ms.
+    pub last_flush_ms: u64,
 }
 
 pub struct Offline {
@@ -111,6 +129,8 @@ pub struct Offline {
     queue: Mutex<PendingQueue>,
     /// The user's dissemination layer, if attached.
     dissem: Mutex<Option<Weak<Disseminator>>>,
+    /// A flush is running.
+    flushing: AtomicBool,
     tasks: Mutex<Vec<AbortHandle>>,
 }
 
@@ -140,6 +160,7 @@ impl Offline {
             reconnect_timer: Mutex::new(None),
             queue: Mutex::new(PendingQueue::with_limits(limits)),
             dissem: Mutex::new(None),
+            flushing: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
         });
         let weak = Arc::downgrade(&o);
@@ -227,6 +248,11 @@ impl Offline {
         self.queue.lock().unwrap().len()
     }
 
+    /// A copy of the queued entries, oldest first (status output, tests).
+    pub fn queue_snapshot(&self) -> Vec<Entry> {
+        self.queue.lock().unwrap().entries().cloned().collect()
+    }
+
     pub fn queue_stats(&self) -> QueueStats {
         self.queue.lock().unwrap().stats()
     }
@@ -282,7 +308,7 @@ impl Offline {
     /// refuses a heartbeat for a registration it no longer holds (the lease
     /// ran out while the user was unreachable), so the user registers again
     /// with the same incarnation and a higher sequence number.
-    async fn heartbeat_once(&self) {
+    async fn heartbeat_once(self: &Arc<Self>) {
         self.stats.lock().unwrap().heartbeats += 1;
         let result = self.peer.heartbeat(None).await;
         {
@@ -290,6 +316,13 @@ impl Offline {
             match result {
                 Ok(_) => s.heartbeat_replies += 1,
                 Err(_) => s.heartbeat_failures += 1,
+            }
+        }
+        // Back in the directory first, so peers can find the user again
+        // before its queued updates (and their replies) arrive.
+        if let Ok(false) = result {
+            if self.peer.register().await.is_ok() {
+                self.stats.lock().unwrap().reregistrations += 1;
             }
         }
         let now = common::unix_ms();
@@ -302,12 +335,99 @@ impl Offline {
         };
         if let Some(change) = change {
             self.on_change(change);
-        }
-        if let Ok(false) = result {
-            if self.peer.register().await.is_ok() {
-                self.stats.lock().unwrap().reregistrations += 1;
+            if matches!(change, Change::CameBack { .. }) {
+                self.reconnected();
             }
         }
+    }
+
+    /// Runs the reconnection steps without holding up the heartbeats.
+    fn reconnected(self: &Arc<Self>) {
+        if let Some(d) = self.dissem.lock().unwrap().as_ref().and_then(Weak::upgrade) {
+            d.refresh_views(); // subscriber lists from before the outage are stale
+        }
+        let o = self.clone();
+        tokio::spawn(async move {
+            o.flush().await;
+        });
+    }
+
+    /// Empties the pending queue: drops expired entries, then sends the
+    /// rest, oldest first per destination and destinations in parallel.
+    /// Returns how many were delivered. A destination that still cannot be
+    /// reached keeps its entries (in order) for the next flush. At most one
+    /// flush runs at a time; a concurrent call returns 0 at once.
+    pub async fn flush(self: &Arc<Self>) -> usize {
+        if self.flushing.swap(true, Ordering::SeqCst) {
+            return 0;
+        }
+        let started = Instant::now();
+        let entries = {
+            let mut q = self.queue.lock().unwrap();
+            q.expire(common::unix_ms());
+            q.take_all()
+        };
+        // One ordered list per destination.
+        let mut order: Vec<String> = Vec::new();
+        let mut by_dest: HashMap<String, Vec<Entry>> = HashMap::new();
+        for e in entries {
+            let dest = match &e.pending {
+                Pending::Peer { to, .. } => format!("peer:{to}"),
+                Pending::Incident { .. } => "cloud".to_string(),
+            };
+            if !by_dest.contains_key(&dest) {
+                order.push(dest.clone());
+            }
+            by_dest.entry(dest).or_default().push(e);
+        }
+        let mut set = JoinSet::new();
+        for dest in order {
+            let list = by_dest.remove(&dest).unwrap_or_default();
+            let o = self.clone();
+            set.spawn(async move { o.deliver_in_order(list).await });
+        }
+        let mut delivered = 0;
+        while let Some(r) = set.join_next().await {
+            delivered += r.unwrap_or(0);
+        }
+        {
+            let mut s = self.stats.lock().unwrap();
+            s.flushes += 1;
+            s.delivered_from_queue += delivered as u64;
+            s.last_flush_ms = started.elapsed().as_millis() as u64;
+        }
+        self.flushing.store(false, Ordering::SeqCst);
+        delivered
+    }
+
+    /// Sends one destination's entries in order; at the first one that
+    /// cannot be delivered yet, it and the rest go back to the queue.
+    async fn deliver_in_order(&self, list: Vec<Entry>) -> usize {
+        let mut delivered = 0;
+        let mut rest = list.into_iter();
+        while let Some(entry) = rest.next() {
+            let result = match &entry.pending {
+                Pending::Peer { to, payload, ttl } => self
+                    .peer
+                    .send_with_ttl(to, payload.clone(), *ttl)
+                    .await
+                    .map(|_| ()),
+                // Incident reports are resubmitted by a later step.
+                Pending::Incident { .. } => Err(SendError::Unreachable),
+            };
+            match result {
+                Ok(()) => delivered += 1,
+                Err(e) if retryable(&e) => {
+                    let mut q = self.queue.lock().unwrap();
+                    q.requeue(entry);
+                    for later in rest.by_ref() {
+                        q.restore(later);
+                    }
+                }
+                Err(_) => self.stats.lock().unwrap().failed_from_queue += 1,
+            }
+        }
+        delivered
     }
 
     fn on_change(&self, change: Change) {

@@ -191,6 +191,11 @@ impl PendingQueue {
     /// Puts an entry back after a failed attempt, keeping its place in time.
     pub fn requeue(&mut self, mut entry: Entry) {
         entry.attempts += 1;
+        self.restore(entry);
+    }
+
+    /// Puts an entry back untried (its turn did not come), keeping its place.
+    pub fn restore(&mut self, entry: Entry) {
         let at = self
             .entries
             .iter()

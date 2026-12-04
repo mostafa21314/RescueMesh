@@ -250,3 +250,70 @@ fn incident(id: u128, version: u64) -> PeerPayload {
         summary: format!("fire v{version}"),
     }
 }
+
+/// Polls `cond` every 20 ms for up to 5 s.
+async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..250 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+#[tokio::test]
+async fn the_queue_is_delivered_in_order_on_reconnection() {
+    let resolver = Arc::new(Resolver::fixed([]));
+    let alice = peer("alice", &resolver).await;
+    let inbox = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let i = inbox.clone();
+    let _bob = peer_with(
+        "bob",
+        &resolver,
+        Arc::new(move |env: &Envelope, _| i.lock().unwrap().push(env.payload.clone())),
+    )
+    .await;
+    let off = Offline::start(alice.clone(), fast());
+
+    off.disconnect(true);
+    until(&off, LinkState::Offline).await;
+    for n in 1..=3 {
+        assert!(matches!(off.send("bob", note(&n.to_string())).await, Sent::Queued));
+    }
+    off.disconnect(false);
+    until(&off, LinkState::Online).await;
+    eventually("bob has all three", || inbox.lock().unwrap().len() == 3).await;
+    assert_eq!(*inbox.lock().unwrap(), vec![note("1"), note("2"), note("3")]);
+    eventually("queue empty", || off.queued() == 0).await;
+    let s = off.stats();
+    assert_eq!((s.flushes, s.delivered_from_queue), (1, 3), "{s:?}");
+}
+
+#[tokio::test]
+async fn entries_for_a_destination_still_away_stay_queued() {
+    let resolver = Arc::new(Resolver::fixed([]));
+    let alice = peer("alice", &resolver).await;
+    let bob = peer("bob", &resolver).await;
+    let (h, got) = counting();
+    let _carol = peer_with("carol", &resolver, h).await;
+    let off = Offline::start(alice.clone(), fast());
+
+    off.disconnect(true);
+    until(&off, LinkState::Offline).await;
+    off.send("bob", note("b1")).await;
+    off.send("bob", note("b2")).await;
+    off.send("carol", note("c1")).await;
+    bob.set_offline(true);
+    off.disconnect(false);
+    until(&off, LinkState::Online).await;
+    eventually("carol got hers", || got.load(Ordering::SeqCst) == 1).await;
+    eventually("flush finished", || off.stats().flushes == 1).await;
+    assert_eq!(off.queued(), 2, "bob's two wait for him");
+    let attempts: Vec<_> = off_entries(&off);
+    assert_eq!(attempts, vec![1, 0], "only the first of bob's was tried");
+}
+
+fn off_entries(off: &Offline) -> Vec<u32> {
+    off.queue_snapshot().iter().map(|e| e.attempts).collect()
+}
