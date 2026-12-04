@@ -360,3 +360,46 @@ async fn an_interceptor_sees_messages_first_and_can_consume_them() {
     eventually("one passed on", || got.load(Ordering::SeqCst) == 1).await;
     assert_eq!(bob.stats().delivered, 2);
 }
+
+fn summary(id: u128, version: u64) -> PeerPayload {
+    PeerPayload::IncidentSummary {
+        incident_id: uuid::Uuid::from_u128(id),
+        category: common::Category::Fire,
+        zone: 1,
+        severity: 3,
+        version,
+        summary: format!("fire v{version}"),
+    }
+}
+
+#[tokio::test]
+async fn a_peer_answers_a_catch_up_request_with_the_latest_versions() {
+    let resolver = Arc::new(Resolver::fixed([]));
+    let carol = peer("carol", &resolver).await;
+    let (h, bob_got) = counting();
+    let bob = peer_with("bob", &resolver, h).await;
+    let off = Offline::start(bob.clone(), fast());
+    let inbox = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let i = inbox.clone();
+    let alice = peer_with(
+        "alice",
+        &resolver,
+        Arc::new(move |env: &Envelope, _| i.lock().unwrap().push(env.payload.clone())),
+    )
+    .await;
+
+    for p in [summary(1, 1), summary(1, 2), summary(2, 1), note("not an item")] {
+        carol.send("bob", p).await.unwrap();
+    }
+    eventually("bob got all four", || bob_got.load(Ordering::SeqCst) == 4).await;
+    alice
+        .send("bob", PeerPayload::CatchUp { zone: 1, window_ms: 10_000 })
+        .await
+        .unwrap();
+    eventually("alice caught up", || inbox.lock().unwrap().len() == 2).await;
+    let got = inbox.lock().unwrap().clone();
+    assert!(got.contains(&summary(1, 2)) && got.contains(&summary(2, 1)), "{got:?}");
+    assert_eq!(bob_got.load(Ordering::SeqCst), 4, "the request itself was consumed");
+    eventually("counted", || off.stats().catchups_served == 1).await;
+    assert_eq!(off.stats().catchup_items_sent, 2);
+}

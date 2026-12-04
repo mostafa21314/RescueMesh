@@ -36,6 +36,11 @@
 //! the attached [`LeaseManager`]'s `reconcile_pending`
 //! ([`Offline::attach_leases`]); claims whose authority is still away stay
 //! pending and are retried with the queue.
+//!
+//! **Catch-up.** Every user keeps the latest version of each item it
+//! receives ([`store`]) and answers a zone peer's
+//! `PeerPayload::CatchUp { zone, window_ms }` with the items about that zone
+//! it received within the window, as ordinary direct payloads.
 
 pub mod link;
 pub mod queue;
@@ -48,7 +53,9 @@ use crate::{Client, Outcome};
 use common::peer::PeerPayload;
 use common::{Incident, RequestId};
 use link::{Change, Link, LinkState};
+use common::peer::Envelope;
 use queue::{Entry, Limits, Pending, PendingQueue, QueueStats};
+use store::{LatestStore, StoreLimits};
 use tokio::task::JoinSet;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,6 +76,10 @@ pub struct OfflineConfig {
     pub limits: Limits,
     /// While online, how often a non-empty queue is retried.
     pub retry_every: Duration,
+    /// Limits of the store that answers catch-up requests.
+    pub store: StoreLimits,
+    /// Most items sent in answer to one catch-up request (newest kept).
+    pub catchup_max_items: usize,
 }
 
 impl Default for OfflineConfig {
@@ -78,6 +89,8 @@ impl Default for OfflineConfig {
             miss_limit: 2,
             limits: Limits::default(),
             retry_every: Duration::from_secs(5),
+            store: StoreLimits::default(),
+            catchup_max_items: 64,
         }
     }
 }
@@ -149,6 +162,10 @@ pub struct OfflineStats {
     /// Speculative claims the authority answered after reconnection
     /// (confirmed, conflict or denied).
     pub claims_reconciled: u64,
+    /// Catch-up requests this user answered for others.
+    pub catchups_served: u64,
+    /// Items sent in those answers.
+    pub catchup_items_sent: u64,
 }
 
 pub struct Offline {
@@ -174,11 +191,14 @@ pub struct Offline {
     reconciled: Mutex<Vec<Reconciled>>,
     /// A reconciliation is running.
     reconciling: AtomicBool,
+    /// Latest version of each received item, for catch-up requests.
+    store: Mutex<LatestStore>,
     tasks: Mutex<Vec<AbortHandle>>,
 }
 
 impl Drop for Offline {
     fn drop(&mut self) {
+        self.peer.set_interceptor(None);
         for t in self.tasks.lock().unwrap().drain(..) {
             t.abort();
         }
@@ -193,6 +213,7 @@ impl Offline {
     pub fn start(peer: Arc<Peer>, cfg: OfflineConfig) -> Arc<Offline> {
         let (state, _) = watch::channel(LinkState::Online);
         let limits = cfg.limits;
+        let store_limits = cfg.store;
         let o = Arc::new(Offline {
             peer,
             link: Mutex::new(Link::new(cfg.miss_limit)),
@@ -208,8 +229,13 @@ impl Offline {
             leases: Mutex::new(None),
             reconciled: Mutex::new(Vec::new()),
             reconciling: AtomicBool::new(false),
+            store: Mutex::new(LatestStore::new(store_limits)),
             tasks: Mutex::new(Vec::new()),
         });
+        let weak = Arc::downgrade(&o);
+        o.peer.set_interceptor(Some(Arc::new(move |env: &Envelope| {
+            weak.upgrade().is_some_and(|o| o.intercept(env))
+        })));
         let weak = Arc::downgrade(&o);
         let every = o.cfg.heartbeat_every;
         let heartbeats = tokio::spawn(async move {
@@ -491,6 +517,44 @@ impl Offline {
                 self.reconnected();
             }
         }
+    }
+
+    /// Sees every message delivered to the user: remembers items, answers
+    /// (and consumes) catch-up requests.
+    fn intercept(self: &Arc<Self>, env: &Envelope) -> bool {
+        let now = common::unix_ms();
+        if let PeerPayload::CatchUp { zone, window_ms } = env.payload {
+            let window = window_ms.min(self.cfg.store.max_age_ms);
+            let mut items = {
+                let mut store = self.store.lock().unwrap();
+                store.evict(now);
+                store.since(zone, now.saturating_sub(window))
+            };
+            let max = self.cfg.catchup_max_items;
+            if items.len() > max {
+                items.drain(..items.len() - max);
+            }
+            let o = self.clone();
+            let to = env.from.clone();
+            tokio::spawn(async move { o.answer_catch_up(&to, items).await });
+            return true;
+        }
+        self.store.lock().unwrap().record(&env.payload, now);
+        false
+    }
+
+    async fn answer_catch_up(&self, to: &str, items: Vec<PeerPayload>) {
+        let mut sent = 0;
+        for item in items {
+            match self.peer.send(to, item).await {
+                Ok(_) => sent += 1,
+                Err(SendError::TooLarge) => {}
+                Err(_) => break, // the requester went away again
+            }
+        }
+        let mut s = self.stats.lock().unwrap();
+        s.catchups_served += 1;
+        s.catchup_items_sent += sent;
     }
 
     /// Runs the reconnection steps without holding up the heartbeats.
