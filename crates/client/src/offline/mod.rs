@@ -2,7 +2,7 @@
 //!
 //! An [`Offline`] layer runs next to one simulated user's [`Peer`]. It keeps
 //! the user's presence in the Discovery Service alive with periodic
-//! heartbeats.
+//! heartbeats, and registers again when the lease has run out.
 
 use crate::p2p::Peer;
 use std::sync::{Arc, Mutex};
@@ -33,6 +33,9 @@ pub struct OfflineStats {
     pub heartbeat_replies: u64,
     /// Heartbeats no cloud node answered.
     pub heartbeat_failures: u64,
+    /// Heartbeats refused because the registration had expired (or was
+    /// unknown), followed by a fresh registration.
+    pub reregistrations: u64,
 }
 
 pub struct Offline {
@@ -87,14 +90,24 @@ impl Offline {
         self.stats.lock().unwrap().clone()
     }
 
-    /// One heartbeat: refreshes the presence lease.
+    /// One heartbeat: refreshes the presence lease. The Discovery Service
+    /// refuses a heartbeat for a registration it no longer holds (the lease
+    /// ran out while the user was unreachable), so the user registers again
+    /// with the same incarnation and a higher sequence number.
     async fn heartbeat_once(&self) {
         self.stats.lock().unwrap().heartbeats += 1;
         let result = self.peer.heartbeat(None).await;
-        let mut s = self.stats.lock().unwrap();
-        match result {
-            Ok(_) => s.heartbeat_replies += 1,
-            Err(_) => s.heartbeat_failures += 1,
+        {
+            let mut s = self.stats.lock().unwrap();
+            match result {
+                Ok(_) => s.heartbeat_replies += 1,
+                Err(_) => s.heartbeat_failures += 1,
+            }
+        }
+        if let Ok(false) = result {
+            if self.peer.register().await.is_ok() {
+                self.stats.lock().unwrap().reregistrations += 1;
+            }
         }
     }
 }

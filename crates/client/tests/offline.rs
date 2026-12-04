@@ -41,7 +41,23 @@ async fn heartbeats_refresh_the_presence_lease() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let s = off.stats();
     assert!(s.heartbeats >= 3, "{s:?}");
-    assert_eq!(s.heartbeat_replies, s.heartbeats, "{s:?}");
+    // Every heartbeat is answered (the last one may still be in flight).
+    assert!(s.heartbeat_replies + 1 >= s.heartbeats && s.heartbeat_failures == 0, "{s:?}");
     // An accepted heartbeat stamps the lease's expiry on the local record.
     assert!(alice.record().expires_at_ms > 0);
+}
+
+#[tokio::test]
+async fn an_expired_registration_is_renewed() {
+    let resolver = Arc::new(Resolver::fixed([]));
+    let alice = peer("alice", &resolver).await;
+    // The directory forgets alice, as when her lease runs out.
+    let r = alice.record();
+    assert!(resolver.unregister(r.user_id, r.incarnation, r.seq + 1).await.unwrap());
+    assert!(resolver.lookup("alice").await.unwrap().is_none());
+    let off = Offline::start(alice.clone(), fast());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(off.stats().reregistrations >= 1, "{:?}", off.stats());
+    let back = resolver.lookup("alice").await.unwrap().expect("registered again");
+    assert_eq!(back.incarnation, alice.record().incarnation);
 }
