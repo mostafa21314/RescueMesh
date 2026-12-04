@@ -193,3 +193,18 @@ async fn updates_sent_while_offline_are_queued_not_sent() {
     assert_eq!(alice.stats().sent_failed, sent_before, "no attempt was made");
     assert_eq!(got.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn an_unreachable_or_unregistered_destination_is_retained() {
+    let resolver = Arc::new(Resolver::fixed([]));
+    let alice = peer("alice", &resolver).await;
+    let bob = peer("bob", &resolver).await;
+    let off = Offline::start(alice.clone(), fast());
+
+    bob.set_offline(true); // bob's network is down: no acknowledgement
+    assert!(matches!(off.send("bob", note("1")).await, Sent::Queued));
+    // dave is not in the directory (never registered, or his lease ran out)
+    assert!(matches!(off.send("dave", note("2")).await, Sent::Queued));
+    assert_eq!(off.queued(), 2);
+    assert!(off.is_online(), "alice herself is fine");
+}

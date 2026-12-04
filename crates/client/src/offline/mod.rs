@@ -13,6 +13,9 @@
 //!
 //! While the user is offline, [`Offline::send`] keeps P2P updates in a local
 //! pending queue ([`queue`]) instead of sending them into a dead network.
+//! Online, it also keeps an update whose destination could not be reached
+//! (no acknowledgement, or no current registration): the sender is "another
+//! peer" that retains it for later delivery.
 
 pub mod link;
 pub mod queue;
@@ -58,6 +61,17 @@ pub enum Sent {
     /// Not delivered and not kept: refused by the queue (obsolete or
     /// expired), or a failure a retry cannot fix.
     Dropped(Option<SendError>),
+}
+
+/// Failures a later attempt can fix: the destination (or the directory, or
+/// this user's own network) did not answer, or the destination is not
+/// registered right now (its lease ran out while it was away). A refusal by
+/// the wrong peer or an oversized message would fail again.
+pub fn retryable(e: &SendError) -> bool {
+    matches!(
+        e,
+        SendError::Unreachable | SendError::UnknownPeer | SendError::Directory(_)
+    )
 }
 
 /// Counters for one user.
@@ -155,8 +169,9 @@ impl Offline {
         *self.state.borrow() == LinkState::Online
     }
 
-    /// Sends a P2P update to `to`, or keeps it in the pending queue while
-    /// the user is offline (no attempt is made: the network is known dead).
+    /// Sends a P2P update to `to`, or keeps it in the pending queue: while
+    /// the user is offline (no attempt is made: the network is known dead),
+    /// and when `to` could not be reached now.
     pub async fn send(&self, to: &str, payload: PeerPayload) -> Sent {
         if !self.is_online() {
             return self.enqueue(Pending::Peer {
@@ -165,8 +180,13 @@ impl Offline {
                 ttl: 0,
             });
         }
-        match self.peer.send(to, payload).await {
+        match self.peer.send(to, payload.clone()).await {
             Ok(d) => Sent::Delivered(d),
+            Err(e) if retryable(&e) => self.enqueue(Pending::Peer {
+                to: to.into(),
+                payload,
+                ttl: 0,
+            }),
             Err(e) => Sent::Dropped(Some(e)),
         }
     }
