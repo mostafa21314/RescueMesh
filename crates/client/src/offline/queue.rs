@@ -9,6 +9,12 @@
 //! `PeerPayload::item_version` key) for the same user replace each other:
 //! only the highest version is kept, since a receiver would discard an older
 //! one anyway.
+//!
+//! **Retention.** Every entry has a deadline, fixed when it is queued: the
+//! earliest of `max_retention_ms` after queueing and the item's own end (an
+//! offer's or assignment's `expires_at_ms`, an incident report's
+//! `timestamp_ms + ttl_ms`, a disseminated rumor's age limit, which its
+//! receivers enforce anyway). [`PendingQueue::expire`] drops entries past it.
 
 use common::peer::{PeerPayload, UserId};
 use common::{Incident, RequestId};
@@ -41,6 +47,8 @@ pub struct Entry {
     pub pending: Pending,
     /// When it entered the queue, Unix ms.
     pub queued_at_ms: u64,
+    /// Dropped (as expired) after this, Unix ms.
+    pub deadline_ms: u64,
     /// Delivery attempts made since it was queued.
     pub attempts: u32,
 }
@@ -52,19 +60,52 @@ pub struct QueueStats {
     /// Dropped because a newer version of the same item for the same user
     /// was (or became) queued.
     pub obsolete: u64,
+    /// Dropped because its deadline passed before it could be delivered.
+    pub expired: u64,
     /// Taken out to be sent again.
     pub taken: u64,
+}
+
+/// Retention limits (docs/offline.md, "Retention").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Longest time any entry is kept.
+    pub max_retention_ms: u64,
+    /// Age limit of a disseminated rumor (`DissemConfig::max_age`): an older
+    /// copy is discarded by its receivers, so it is not worth keeping.
+    pub rumor_max_age_ms: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_retention_ms: 60_000,
+            rumor_max_age_ms: 30_000,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct PendingQueue {
     entries: VecDeque<Entry>,
+    limits: Limits,
     stats: QueueStats,
 }
 
 impl PendingQueue {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_limits(limits: Limits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     pub fn len(&self) -> usize {
@@ -85,9 +126,15 @@ impl PendingQueue {
     }
 
     /// Adds an update at the back of the queue and returns its local id, or
-    /// `None` if a newer (or the same) version of the item is already queued
-    /// for the same user. An older queued version is removed.
+    /// `None` if it is already past its deadline, or if a newer (or the same)
+    /// version of the item is already queued for the same user. An older
+    /// queued version is removed.
     pub fn push(&mut self, pending: Pending, now_ms: u64) -> Option<Uuid> {
+        let deadline_ms = deadline(&pending, now_ms, &self.limits);
+        if deadline_ms <= now_ms {
+            self.stats.expired += 1;
+            return None;
+        }
         if let Some((to, key, version)) = item_of(&pending) {
             let same = self.entries.iter().position(|e| {
                 item_of(&e.pending).is_some_and(|(t, k, _)| t == to && k == key)
@@ -106,10 +153,20 @@ impl PendingQueue {
             id,
             pending,
             queued_at_ms: now_ms,
+            deadline_ms,
             attempts: 0,
         });
         self.stats.queued += 1;
         Some(id)
+    }
+
+    /// Drops every entry whose deadline has passed; returns how many.
+    pub fn expire(&mut self, now_ms: u64) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.deadline_ms > now_ms);
+        let dropped = before - self.entries.len();
+        self.stats.expired += dropped as u64;
+        dropped
     }
 
     /// Takes every entry out, oldest first, to be sent again. Entries that
@@ -128,6 +185,37 @@ impl PendingQueue {
             .position(|e| e.queued_at_ms > entry.queued_at_ms)
             .unwrap_or(self.entries.len());
         self.entries.insert(at, entry);
+    }
+}
+
+/// When an entry stops being worth delivering (see the module docs).
+fn deadline(p: &Pending, now_ms: u64, limits: &Limits) -> u64 {
+    let retention = now_ms.saturating_add(limits.max_retention_ms);
+    let own = match p {
+        Pending::Peer { payload, .. } => payload_end(payload, limits),
+        Pending::Incident { incident, .. } => {
+            Some(incident.timestamp_ms.saturating_add(incident.ttl_ms))
+        }
+    };
+    own.map_or(retention, |end| end.min(retention))
+}
+
+/// The end of an item's usefulness, if the payload carries one.
+fn payload_end(p: &PeerPayload, limits: &Limits) -> Option<u64> {
+    match p {
+        PeerPayload::ResourceOffer { expires_at_ms, .. }
+        | PeerPayload::AssignmentUpdate { expires_at_ms, .. }
+            if *expires_at_ms > 0 =>
+        {
+            Some(*expires_at_ms)
+        }
+        PeerPayload::Rumor {
+            origin_at_us, item, ..
+        } => {
+            let age_end = (origin_at_us / 1_000).saturating_add(limits.rumor_max_age_ms);
+            Some(payload_end(item, limits).map_or(age_end, |end| end.min(age_end)))
+        }
+        _ => None,
     }
 }
 
@@ -211,6 +299,90 @@ pub(crate) mod tests {
         q.push(incident("bob", 8, 1), 10).unwrap();
         assert_eq!(q.len(), 3);
         assert_eq!(q.stats().obsolete, 0);
+    }
+
+    #[test]
+    fn entries_expire_after_the_retention_limit() {
+        let mut q = PendingQueue::with_limits(Limits {
+            max_retention_ms: 100,
+            ..Limits::default()
+        });
+        q.push(note("bob", "a"), 0).unwrap();
+        q.push(note("bob", "b"), 50).unwrap();
+        assert_eq!(q.expire(99), 0);
+        assert_eq!(q.expire(100), 1, "the first reached its deadline");
+        assert_eq!(q.expire(150), 1);
+        assert!(q.is_empty());
+        assert_eq!(q.stats().expired, 2);
+    }
+
+    #[test]
+    fn an_offer_expires_with_the_offer() {
+        let mut q = PendingQueue::new();
+        let offer = Pending::Peer {
+            to: "bob".into(),
+            payload: PeerPayload::ResourceOffer {
+                resource_id: Uuid::from_u128(1),
+                kind: "stretcher".into(),
+                quantity: 1,
+                zone: 1,
+                expires_at_ms: 1_000,
+                version: 1,
+            },
+            ttl: 0,
+        };
+        q.push(offer.clone(), 0).unwrap();
+        assert_eq!(q.entries().next().unwrap().deadline_ms, 1_000);
+        assert_eq!(q.push(offer, 1_000), None, "already expired: not queued");
+        assert_eq!(q.stats().expired, 1);
+    }
+
+    #[test]
+    fn a_rumor_expires_at_its_age_limit() {
+        let mut q = PendingQueue::new();
+        let Pending::Peer { payload: item, .. } = incident("bob", 7, 1) else { unreachable!() };
+        let rumor = Pending::Peer {
+            to: "bob".into(),
+            payload: PeerPayload::Rumor {
+                rumor_id: Uuid::from_u128(9),
+                origin: "carol".into(),
+                origin_at_us: 5_000_000,
+                zone: 1,
+                hops: 1,
+                item: Box::new(item),
+            },
+            ttl: 2,
+        };
+        q.push(rumor, 6_000).unwrap();
+        assert_eq!(q.entries().next().unwrap().deadline_ms, 5_000 + 30_000);
+    }
+
+    #[test]
+    fn an_incident_report_expires_with_the_incident() {
+        let mut q = PendingQueue::new();
+        let incident = common::Incident {
+            incident_id: Uuid::from_u128(3),
+            reporter: "alice".into(),
+            category: common::Category::Fire,
+            zone: 2,
+            severity: 4,
+            timestamp_ms: 1_000,
+            status: common::IncidentStatus::Reported,
+            ttl_ms: 5_000,
+        };
+        q.push(
+            Pending::Incident {
+                request_id: common::RequestId {
+                    client_id: Uuid::from_u128(1),
+                    seq: 0,
+                },
+                incident,
+                complexity: 1,
+            },
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(q.entries().next().unwrap().deadline_ms, 6_000);
     }
 
     #[test]
