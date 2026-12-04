@@ -51,6 +51,8 @@ async fn peer_with(user: &str, resolver: &Arc<Resolver>, handler: Handler) -> Ar
 fn fast() -> OfflineConfig {
     OfflineConfig {
         heartbeat_every: Duration::from_millis(50),
+        // Long, so that tests see one flush per reconnection unless they ask.
+        retry_every: Duration::from_secs(60),
         ..OfflineConfig::default()
     }
 }
@@ -316,4 +318,26 @@ async fn entries_for_a_destination_still_away_stay_queued() {
 
 fn off_entries(off: &Offline) -> Vec<u32> {
     off.queue_snapshot().iter().map(|e| e.attempts).collect()
+}
+
+#[tokio::test]
+async fn a_destination_that_comes_back_gets_its_updates_on_the_next_retry() {
+    let resolver = Arc::new(Resolver::fixed([]));
+    let alice = peer("alice", &resolver).await;
+    let (h, got) = counting();
+    let bob = peer_with("bob", &resolver, h).await;
+    let off = Offline::start(
+        alice.clone(),
+        OfflineConfig {
+            retry_every: Duration::from_millis(300),
+            ..fast()
+        },
+    );
+
+    bob.set_offline(true);
+    assert!(matches!(off.send("bob", note("while you were out")).await, Sent::Queued));
+    bob.set_offline(false);
+    eventually("bob got it on a retry", || got.load(Ordering::SeqCst) == 1).await;
+    eventually("queue empty", || off.queued() == 0).await;
+    assert!(off.stats().flushes >= 1);
 }

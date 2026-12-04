@@ -23,7 +23,9 @@
 //! user registers again if its lease ran out, then [`Offline::flush`]
 //! empties the queue: expired entries are dropped, the rest are sent in
 //! their original order, destinations in parallel. Entries for a destination
-//! that still does not answer go back to the queue.
+//! that still does not answer go back to the queue. While online, the queue
+//! is also retried every `retry_every`, for destinations that were away and
+//! have come back.
 
 pub mod link;
 pub mod queue;
@@ -52,6 +54,8 @@ pub struct OfflineConfig {
     pub miss_limit: u32,
     /// Retention limits of the pending queue.
     pub limits: Limits,
+    /// While online, how often a non-empty queue is retried.
+    pub retry_every: Duration,
 }
 
 impl Default for OfflineConfig {
@@ -60,6 +64,7 @@ impl Default for OfflineConfig {
             heartbeat_every: Duration::from_secs(3),
             miss_limit: 2,
             limits: Limits::default(),
+            retry_every: Duration::from_secs(5),
         }
     }
 }
@@ -106,7 +111,7 @@ pub struct OfflineStats {
     /// How long the last disconnection lasted, from the first missed
     /// heartbeat to the first answer.
     pub last_offline_for_ms: u64,
-    /// Times the queue was emptied (on reconnection).
+    /// Times the queue was emptied (on reconnection, or a periodic retry).
     pub flushes: u64,
     /// Queued updates delivered by a flush.
     pub delivered_from_queue: u64,
@@ -175,7 +180,25 @@ impl Offline {
                 o.heartbeat_once().await;
             }
         });
-        o.tasks.lock().unwrap().push(heartbeats.abort_handle());
+        let weak = Arc::downgrade(&o);
+        let retry_every = o.cfg.retry_every;
+        let retries = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(retry_every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let Some(o) = weak.upgrade() else { break };
+                if o.is_online() && o.queued() > 0 {
+                    o.flush().await;
+                }
+            }
+        });
+        {
+            let mut tasks = o.tasks.lock().unwrap();
+            tasks.push(heartbeats.abort_handle());
+            tasks.push(retries.abort_handle());
+        }
         o
     }
 
