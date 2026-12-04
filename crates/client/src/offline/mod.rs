@@ -39,6 +39,7 @@
 
 pub mod link;
 pub mod queue;
+pub mod store;
 
 use crate::p2p::dissem::Disseminator;
 use crate::p2p::{Delivery, Peer, SendError};
