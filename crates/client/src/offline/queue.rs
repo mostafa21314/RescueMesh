@@ -4,6 +4,11 @@
 //! Pure data structure with no I/O. The offline layer pushes an entry when
 //! the user is offline, or when a destination did not answer, and takes the
 //! entries back out in arrival order when it can try again.
+//!
+//! **Obsolete updates.** Updates about the same item (same
+//! `PeerPayload::item_version` key) for the same user replace each other:
+//! only the highest version is kept, since a receiver would discard an older
+//! one anyway.
 
 use common::peer::{PeerPayload, UserId};
 use common::{Incident, RequestId};
@@ -44,6 +49,9 @@ pub struct Entry {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueueStats {
     pub queued: u64,
+    /// Dropped because a newer version of the same item for the same user
+    /// was (or became) queued.
+    pub obsolete: u64,
     /// Taken out to be sent again.
     pub taken: u64,
 }
@@ -76,8 +84,23 @@ impl PendingQueue {
         self.entries.iter()
     }
 
-    /// Adds an update at the back of the queue; returns its local id.
-    pub fn push(&mut self, pending: Pending, now_ms: u64) -> Uuid {
+    /// Adds an update at the back of the queue and returns its local id, or
+    /// `None` if a newer (or the same) version of the item is already queued
+    /// for the same user. An older queued version is removed.
+    pub fn push(&mut self, pending: Pending, now_ms: u64) -> Option<Uuid> {
+        if let Some((to, key, version)) = item_of(&pending) {
+            let same = self.entries.iter().position(|e| {
+                item_of(&e.pending).is_some_and(|(t, k, _)| t == to && k == key)
+            });
+            if let Some(i) = same {
+                let (_, _, queued) = item_of(&self.entries[i].pending).unwrap();
+                self.stats.obsolete += 1;
+                if queued >= version {
+                    return None;
+                }
+                self.entries.remove(i);
+            }
+        }
         let id = Uuid::new_v4();
         self.entries.push_back(Entry {
             id,
@@ -86,7 +109,7 @@ impl PendingQueue {
             attempts: 0,
         });
         self.stats.queued += 1;
-        id
+        Some(id)
     }
 
     /// Takes every entry out, oldest first, to be sent again. Entries that
@@ -105,6 +128,16 @@ impl PendingQueue {
             .position(|e| e.queued_at_ms > entry.queued_at_ms)
             .unwrap_or(self.entries.len());
         self.entries.insert(at, entry);
+    }
+}
+
+/// (addressee, item key, version) of a P2P update that has a version.
+fn item_of(p: &Pending) -> Option<(&str, String, u64)> {
+    match p {
+        Pending::Peer { to, payload, .. } => {
+            payload.item_version().map(|(k, v)| (to.as_str(), k, v))
+        }
+        Pending::Incident { .. } => None,
     }
 }
 
@@ -130,7 +163,54 @@ pub(crate) mod tests {
         assert_eq!(out[0].pending, note("bob", "1"));
         assert_eq!(out[1].pending, note("carol", "2"));
         assert!(q.is_empty());
-        assert_eq!(q.stats(), QueueStats { queued: 2, taken: 2 });
+        let s = q.stats();
+        assert_eq!((s.queued, s.taken), (2, 2));
+    }
+
+    pub fn incident(to: &str, id: u128, version: u64) -> Pending {
+        Pending::Peer {
+            to: to.into(),
+            payload: PeerPayload::IncidentSummary {
+                incident_id: Uuid::from_u128(id),
+                category: common::Category::Medical,
+                zone: 1,
+                severity: 3,
+                version,
+                summary: format!("v{version}"),
+            },
+            ttl: 0,
+        }
+    }
+
+    #[test]
+    fn a_newer_version_replaces_the_queued_one() {
+        let mut q = PendingQueue::new();
+        q.push(incident("bob", 7, 1), 10).unwrap();
+        q.push(note("bob", "unrelated"), 15).unwrap();
+        q.push(incident("bob", 7, 2), 20).unwrap();
+        let left: Vec<_> = q.entries().map(|e| e.pending.clone()).collect();
+        assert_eq!(left, vec![note("bob", "unrelated"), incident("bob", 7, 2)]);
+        assert_eq!(q.stats().obsolete, 1);
+    }
+
+    #[test]
+    fn an_older_version_than_the_queued_one_is_dropped() {
+        let mut q = PendingQueue::new();
+        q.push(incident("bob", 7, 3), 10).unwrap();
+        assert_eq!(q.push(incident("bob", 7, 2), 20), None);
+        assert_eq!(q.push(incident("bob", 7, 3), 30), None, "same version: a duplicate");
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.stats().obsolete, 2);
+    }
+
+    #[test]
+    fn versions_for_different_users_or_items_do_not_interact() {
+        let mut q = PendingQueue::new();
+        q.push(incident("bob", 7, 1), 10).unwrap();
+        q.push(incident("carol", 7, 1), 10).unwrap();
+        q.push(incident("bob", 8, 1), 10).unwrap();
+        assert_eq!(q.len(), 3);
+        assert_eq!(q.stats().obsolete, 0);
     }
 
     #[test]
