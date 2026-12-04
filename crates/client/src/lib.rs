@@ -6,6 +6,7 @@
 //! request_id to all nodes with attempt + 1, up to `max_attempts`. Each
 //! request carries the highest epoch the client has seen in any response.
 
+pub mod lease;
 pub mod p2p;
 pub mod stats;
 pub mod stress;
@@ -67,6 +68,30 @@ impl Outcome {
     }
 }
 
+/// How a lease operation ended, as the client saw it.
+#[derive(Clone, Debug)]
+pub enum LeaseAnswer {
+    /// The item's authority decided. `record` is the newest copy any node
+    /// sent (the authority's, after the op, unless a replica was newer).
+    Decided {
+        outcome: common::lease::LeaseOutcome,
+        answered_by: NodeId,
+        record: Option<common::lease::LeaseRecord>,
+        attempts: u32,
+        latency: Duration,
+    },
+    /// Other nodes answered, the authority did not (muted, crashed, or cut
+    /// off). `replica` is their newest copy of the item.
+    AuthorityUnreachable {
+        authority: NodeId,
+        replica: Option<common::lease::LeaseRecord>,
+        attempts: u32,
+        elapsed: Duration,
+    },
+    /// No node answered.
+    CloudUnreachable { attempts: u32, elapsed: Duration },
+}
+
 /// Message type → (count, bytes), plus frames that could not be sent because
 /// a node was unreachable.
 #[derive(Clone, Debug)]
@@ -85,6 +110,9 @@ struct Dispatch {
     sent: Counters,
     received: Counters,
     unsent: AtomicU64,
+    /// Simulated disconnection (Phase 2 demo and tests): nothing is sent to
+    /// or accepted from the cloud while set. See `Client::set_offline`.
+    offline: AtomicBool,
 }
 
 impl Dispatch {
@@ -97,6 +125,7 @@ impl Dispatch {
                 *request_id
             }
             Message::Busy { request_id } => *request_id,
+            Message::LeaseReply { op_id, .. } => *op_id,
             _ => return,
         };
         // Replies for requests already answered (late duplicates) are dropped.
@@ -159,6 +188,96 @@ impl Client {
 
     pub fn client_id(&self) -> Uuid {
         self.client_id
+    }
+
+    /// A fresh id for one logical operation (requests and lease ops share
+    /// the sequence, so ids never collide).
+    pub fn next_request_id(&self) -> RequestId {
+        RequestId {
+            client_id: self.client_id,
+            seq: self.seq.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// Simulates this client losing (true) or regaining (false) its network
+    /// path to the cloud: frames are dropped both ways, as on a dead link.
+    /// The offline layer of Phase 2 can drive the same switch.
+    pub fn set_offline(&self, offline: bool) {
+        self.dispatch.offline.store(offline, Ordering::SeqCst);
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.dispatch.offline.load(Ordering::SeqCst)
+    }
+
+    /// Sends one lease operation to every node and waits for the item's
+    /// authority to decide it. Retries reuse `op.op_id` (the authority
+    /// answers a duplicate with the original outcome). Other nodes answer
+    /// `NotAuthority`; if only they answer, the authority is unreachable.
+    pub async fn lease_op(&self, op: common::lease::LeaseOp, timeout: Duration, attempts: u32) -> LeaseAnswer {
+        use common::lease::LeaseOutcome;
+        let op_id = op.op_id;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        self.dispatch.pending.lock().unwrap().insert(op_id, tx);
+        let start = Instant::now();
+        let mut authority = None;
+        let mut replica: Option<common::lease::LeaseRecord> = None;
+        let mut answer = None;
+        let mut made = 0;
+        'attempts: for attempt in 1..=attempts.max(1) {
+            made = attempt;
+            let msg = Message::LeaseRequest {
+                op: op.clone(),
+                attempt,
+            };
+            for link in &self.links {
+                if link.try_send(msg.clone()).is_err() {
+                    self.dispatch.unsent.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let deadline = tokio::time::Instant::now() + timeout;
+            while let Ok(Some(reply)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+                let Message::LeaseReply {
+                    answered_by,
+                    outcome,
+                    record,
+                    ..
+                } = reply
+                else {
+                    continue;
+                };
+                if let Some(r) = record {
+                    if replica.as_ref().is_none_or(|old| r.version > old.version) {
+                        replica = Some(r);
+                    }
+                }
+                if let LeaseOutcome::NotAuthority { authority: a } = outcome {
+                    authority = Some(a);
+                    continue;
+                }
+                answer = Some(LeaseAnswer::Decided {
+                    outcome,
+                    answered_by,
+                    record: replica.clone(),
+                    attempts: attempt,
+                    latency: start.elapsed(),
+                });
+                break 'attempts;
+            }
+        }
+        self.dispatch.pending.lock().unwrap().remove(&op_id);
+        answer.unwrap_or_else(|| match authority {
+            Some(authority) => LeaseAnswer::AuthorityUnreachable {
+                authority,
+                replica,
+                attempts: made,
+                elapsed: start.elapsed(),
+            },
+            None => LeaseAnswer::CloudUnreachable {
+                attempts: made,
+                elapsed: start.elapsed(),
+            },
+        })
     }
 
     pub fn highest_epoch(&self) -> Epoch {
@@ -300,6 +419,10 @@ async fn link_task(
             }
         };
         let Some(mut msg) = next else { break };
+        if dispatch.offline.load(Ordering::SeqCst) {
+            dispatch.unsent.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         if let Message::SubmitIncident { request_id, .. } = &msg {
             if !dispatch.pending.lock().unwrap().contains_key(request_id) {
                 continue;
@@ -373,6 +496,9 @@ async fn link_task(
 async fn read_loop(mut rd: common::rr::ReadHalf, alive: Arc<AtomicBool>, dispatch: Arc<Dispatch>) {
     while let Ok(Some((msg, n))) = read_frame(&mut rd).await {
         dispatch.received.add(msg.kind(), n);
+        if dispatch.offline.load(Ordering::SeqCst) {
+            continue;
+        }
         dispatch.deliver(msg);
     }
     alive.store(false, Ordering::Relaxed);
@@ -420,6 +546,23 @@ pub async fn query_results_digest(
 
 /// Asks one node for a cheap load sample (no results digest); the stress
 /// harness polls this during runs.
+/// One node's copy of one lease item, or of its whole lease table.
+pub async fn query_leases(
+    addr: &str,
+    key: Option<common::lease::LeaseKey>,
+    timeout: Duration,
+) -> anyhow::Result<(NodeId, Vec<common::lease::LeaseRecord>)> {
+    tokio::time::timeout(timeout, async {
+        let mut stream = Stream::connect(addr).await?;
+        write_frame(&mut stream, &Message::LeaseQuery { key }).await?;
+        match read_frame(&mut stream).await? {
+            Some((Message::LeaseTable { node_id, records }, _)) => Ok((node_id, records)),
+            other => anyhow::bail!("unexpected reply {other:?}"),
+        }
+    })
+    .await?
+}
+
 pub async fn query_probe(addr: &str, timeout: Duration) -> anyhow::Result<NodeProbe> {
     let fut = async {
         let mut s = Stream::connect(addr).await?;

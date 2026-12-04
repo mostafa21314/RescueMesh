@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod counters;
+pub mod lease;
 pub mod model;
 pub mod msg;
 pub mod peer;

@@ -7,7 +7,7 @@ import uuid
 from collections import Counter, defaultdict
 
 ALLOCATION_POLICY = 'exclusive_asset_partitions_v1'
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 
 
 def resource_verdict(before, after):

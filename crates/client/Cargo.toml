@@ -22,6 +22,8 @@ name = "p2pbench"
 path = "src/bin/p2pbench.rs"
 
 [[bin]]
+name = "lease"
+path = "src/bin/lease.rs"
 name = "dissembench"
 path = "src/bin/dissembench.rs"
 

@@ -14,6 +14,7 @@ pub(crate) struct Snapshot {
     pub peer: NodeId,
     pub records: Vec<RecoveryRecord>,
     pub presence: Vec<common::peer::PeerRecord>,
+    pub leases: Vec<common::lease::LeaseRecord>,
     pub epoch: Epoch,
     pub server: Option<NodeId>,
     pub electing: bool,
@@ -48,10 +49,18 @@ pub(crate) async fn fetch(
         .await?;
         let mut received = Vec::new();
         let mut received_presence = Vec::new();
+        let mut received_leases = Vec::new();
         let mut bytes = 0u64;
         loop {
             match read_frame(&mut stream).await? {
-                Some((Message::RecoveryChunk { records, presence }, n)) => {
+                Some((
+                    Message::RecoveryChunk {
+                        records,
+                        presence,
+                        leases,
+                    },
+                    n,
+                )) => {
                     anyhow::ensure!(
                         received.len() + records.len() <= MAX_RECORDS
                             && received_presence.len() + presence.len() <= MAX_RECORDS,
@@ -60,6 +69,8 @@ pub(crate) async fn fetch(
                     bytes += n as u64;
                     received.extend(records);
                     received_presence.extend(presence);
+                    anyhow::ensure!(received_leases.len() + leases.len() <= MAX_RECORDS, "snapshot too large");
+                    received_leases.extend(leases);
                 }
                 Some((
                     Message::RecoveryComplete {
@@ -79,6 +90,7 @@ pub(crate) async fn fetch(
                         peer: expected,
                         records: received,
                         presence: received_presence,
+                        leases: received_leases,
                         epoch,
                         server,
                         electing,
@@ -119,7 +131,7 @@ pub(crate) async fn probe(addr: &str) -> anyhow::Result<NodeProbe> {
 pub(crate) fn has_history(p: &NodeProbe) -> bool {
     match p.phase {
         NodePhase::Ready => {
-            p.epoch > 0 || p.requests > 0 || p.results > 0 || p.presence_count > 0
+            p.epoch > 0 || p.requests > 0 || p.results > 0 || p.presence_count > 0 || p.lease_records > 0
         }
         NodePhase::Recovering => true,
         NodePhase::Muted | NodePhase::Starting => false,

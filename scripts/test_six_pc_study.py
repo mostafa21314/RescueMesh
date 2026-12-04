@@ -25,7 +25,7 @@ BIN = Path(os.environ.get('RESCUEMESH_BIN_DIR', ROOT / 'target/release'))
 class Statistics(unittest.TestCase):
     def test_resource_safety_is_not_implied_by_measurement_validity(self):
         import copy
-        before = [{'node_id': i, 'protocol_version': 3, 'resource_overcommits': 0, 'replicate_conflicts': 0,
+        before = [{'node_id': i, 'protocol_version': 4, 'resource_overcommits': 0, 'replicate_conflicts': 0,
             'allocation': {'policy': ALLOCATION_POLICY, 'members': [1,2,3], 'rejected_plans': 0,
                            'capacity_violations': 0, 'responder_violations': 0}} for i in range(1,4)]
         after = copy.deepcopy(before)

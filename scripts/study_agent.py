@@ -164,7 +164,7 @@ class Agent:
                         proc = self.spawn([str(self.bin / f'client{EXE}'), '--config', str(cfg), '--count', str(count),
                             '--rate', str(rate), '--complexity', str(complexity), '--seed', str(int(req['seed']) + i),
                             '--reporter', f"study-pc{req.get('pc', 1)}-process{i}", '--start-at-ms', str(start),
-                            '--require-protocol-version', '3',
+                            '--require-protocol-version', '4',
                             '--out', str(out)], stream,
                             env={**os.environ, 'RUST_LOG': 'warn', 'TOKIO_WORKER_THREADS': '2'})
                     parts.append({'proc': proc, 'csv': out, 'log': log})
