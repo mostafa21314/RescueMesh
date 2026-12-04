@@ -208,3 +208,45 @@ async fn an_unreachable_or_unregistered_destination_is_retained() {
     assert_eq!(off.queued(), 2);
     assert!(off.is_online(), "alice herself is fine");
 }
+
+#[tokio::test]
+async fn disseminated_copies_that_fail_go_to_the_queue() {
+    use client::p2p::dissem::{DissemConfig, Disseminator};
+    let resolver = Arc::new(Resolver::fixed([]));
+    let on_item: client::p2p::dissem::OnItem = Arc::new(|_| {});
+    let mut users = Vec::new();
+    for name in ["alice", "bob"] {
+        let d = Disseminator::bind(
+            name,
+            1,
+            Bind::Own("127.0.0.1:0"),
+            P2pConfig::default(),
+            DissemConfig::default(),
+            resolver.clone(),
+            on_item.clone(),
+        )
+        .await
+        .unwrap();
+        d.subscribe(&[1]).await.unwrap();
+        users.push(d);
+    }
+    let (alice, bob) = (&users[0], &users[1]);
+    let off = Offline::start(alice.peer().clone(), fast());
+    off.attach_dissem(alice);
+
+    bob.peer().set_offline(true);
+    let p = alice.publish(1, incident(7, 1)).await;
+    assert_eq!((p.targets, p.sent_ok), (1, 0));
+    assert_eq!(off.queued(), 1, "the copy for bob was kept");
+}
+
+fn incident(id: u128, version: u64) -> PeerPayload {
+    PeerPayload::IncidentSummary {
+        incident_id: uuid::Uuid::from_u128(id),
+        category: common::Category::Fire,
+        zone: 1,
+        severity: 3,
+        version,
+        summary: format!("fire v{version}"),
+    }
+}

@@ -15,17 +15,20 @@
 //! pending queue ([`queue`]) instead of sending them into a dead network.
 //! Online, it also keeps an update whose destination could not be reached
 //! (no acknowledgement, or no current registration): the sender is "another
-//! peer" that retains it for later delivery.
+//! peer" that retains it for later delivery. Disseminated copies that the
+//! dissemination layer could not hand on reach the same queue through its
+//! `on_undeliverable` hook ([`Offline::attach_dissem`]).
 
 pub mod link;
 pub mod queue;
 
+use crate::p2p::dissem::Disseminator;
 use crate::p2p::{Delivery, Peer, SendError};
 use crate::Client;
 use common::peer::PeerPayload;
 use link::{Change, Link, LinkState};
 use queue::{Limits, Pending, PendingQueue, QueueStats};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -106,6 +109,8 @@ pub struct Offline {
     /// Ends the current simulated disconnection.
     reconnect_timer: Mutex<Option<AbortHandle>>,
     queue: Mutex<PendingQueue>,
+    /// The user's dissemination layer, if attached.
+    dissem: Mutex<Option<Weak<Disseminator>>>,
     tasks: Mutex<Vec<AbortHandle>>,
 }
 
@@ -134,6 +139,7 @@ impl Offline {
             client: Mutex::new(None),
             reconnect_timer: Mutex::new(None),
             queue: Mutex::new(PendingQueue::with_limits(limits)),
+            dissem: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
         });
         let weak = Arc::downgrade(&o);
@@ -197,6 +203,23 @@ impl Offline {
             Some(_) => Sent::Queued,
             None => Sent::Dropped(None),
         }
+    }
+
+    /// Keeps the copies `dissem` could not deliver (its `on_undeliverable`
+    /// hook) in this user's pending queue, with their remaining hops. The
+    /// disseminator must belong to the same user as this layer's peer.
+    pub fn attach_dissem(self: &Arc<Self>, dissem: &Arc<Disseminator>) {
+        let weak = Arc::downgrade(self);
+        dissem.on_undeliverable(Arc::new(move |to, payload, ttl| {
+            if let Some(o) = weak.upgrade() {
+                o.enqueue(Pending::Peer {
+                    to: to.into(),
+                    payload: payload.clone(),
+                    ttl,
+                });
+            }
+        }));
+        *self.dissem.lock().unwrap() = Some(Arc::downgrade(dissem));
     }
 
     /// Updates waiting in the pending queue.
