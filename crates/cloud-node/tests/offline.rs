@@ -1,6 +1,8 @@
 //! Offline operation against the real 3-node cloud (docs/offline.md):
 //! incident reports kept while the cloud is unreachable are resubmitted on
-//! reconnection under the same request id and planned exactly once.
+//! reconnection under the same request id and planned exactly once;
+//! speculative claims taken while disconnected are reconciled on
+//! reconnection.
 
 mod support;
 
@@ -8,7 +10,9 @@ use client::offline::link::LinkState;
 use client::offline::{Offline, OfflineConfig, Submitted};
 use client::p2p::directory::Resolver;
 use client::p2p::{Bind, P2pConfig, Peer};
+use client::lease::{Claim, LeaseClientConfig, LeaseManager};
 use client::Client;
+use common::lease::{LeaseKey, LeaseOutcome};
 use common::peer::Envelope;
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,6 +90,51 @@ async fn a_report_made_offline_is_planned_once_after_reconnection() {
         for n in &nodes {
             assert_eq!(n.results_snapshot().len(), 1, "planned exactly once");
         }
+        for n in nodes {
+            shutdown(n).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_taken_offline_is_reconciled_on_reconnection() {
+    limit(async {
+        let (nodes, addrs) = start_cluster().await;
+        let (off, cloud) = user("alice", &addrs).await;
+        let leases = Arc::new(LeaseManager::new(
+            cloud,
+            "alice",
+            LeaseClientConfig {
+                timeout: Duration::from_millis(300),
+                attempts: 2,
+                ..Default::default()
+            },
+        ));
+        off.attach_leases(leases.clone());
+        let key = LeaseKey::Task {
+            incident_id: uuid::Uuid::from_u128(42),
+            role: common::Capability::FirstAid,
+        };
+
+        off.disconnect(true);
+        until(&off, LinkState::Offline).await;
+        let (claim, _) = leases.acquire(key.clone(), 1, Duration::from_secs(20), 500).await;
+        assert!(matches!(claim, Claim::Speculative(_)), "{claim:?}");
+        assert_eq!(off.claims_pending(), 1);
+
+        off.disconnect(false);
+        until(&off, LinkState::Online).await;
+        for _ in 0..100 {
+            if off.stats().claims_reconciled == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let r = off.take_reconciled();
+        assert_eq!(r.len(), 1, "{:?}", off.stats());
+        assert!(matches!(r[0].outcome, Some(LeaseOutcome::Confirmed { .. })), "{r:?}");
+        assert_eq!(off.claims_pending(), 0);
         for n in nodes {
             shutdown(n).await;
         }

@@ -31,12 +31,18 @@
 //! ([`Offline::submit_incident`]): kept while the cloud is unreachable and
 //! resubmitted under the **same request id**, so the cloud plans each
 //! incident at most once (it answers a repeated id from its results table).
+//! Speculative resource claims taken while offline (docs/phase2-leases-
+//! conflicts.md) are reported to their authorities on reconnection through
+//! the attached [`LeaseManager`]'s `reconcile_pending`
+//! ([`Offline::attach_leases`]); claims whose authority is still away stay
+//! pending and are retried with the queue.
 
 pub mod link;
 pub mod queue;
 
 use crate::p2p::dissem::Disseminator;
 use crate::p2p::{Delivery, Peer, SendError};
+use crate::lease::{LeaseManager, Reconciled};
 use crate::{Client, Outcome};
 use common::peer::PeerPayload;
 use common::{Incident, RequestId};
@@ -139,6 +145,9 @@ pub struct OfflineStats {
     pub last_flush_ms: u64,
     /// Incident reports planned only after a resubmission from the queue.
     pub late_plans: u64,
+    /// Speculative claims the authority answered after reconnection
+    /// (confirmed, conflict or denied).
+    pub claims_reconciled: u64,
 }
 
 pub struct Offline {
@@ -158,6 +167,12 @@ pub struct Offline {
     flushing: AtomicBool,
     /// Plans for queued incident reports, received during flushes.
     late_plans: Mutex<Vec<Outcome>>,
+    /// The user's lease manager, if attached.
+    leases: Mutex<Option<Arc<LeaseManager>>>,
+    /// Answers to speculative claims, received on reconnection.
+    reconciled: Mutex<Vec<Reconciled>>,
+    /// A reconciliation is running.
+    reconciling: AtomicBool,
     tasks: Mutex<Vec<AbortHandle>>,
 }
 
@@ -189,6 +204,9 @@ impl Offline {
             dissem: Mutex::new(None),
             flushing: AtomicBool::new(false),
             late_plans: Mutex::new(Vec::new()),
+            leases: Mutex::new(None),
+            reconciled: Mutex::new(Vec::new()),
+            reconciling: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
         });
         let weak = Arc::downgrade(&o);
@@ -212,8 +230,14 @@ impl Offline {
             loop {
                 tick.tick().await;
                 let Some(o) = weak.upgrade() else { break };
-                if o.is_online() && o.queued() > 0 {
+                if !o.is_online() {
+                    continue;
+                }
+                if o.queued() > 0 {
                     o.flush().await;
+                }
+                if o.claims_pending() > 0 {
+                    o.reconcile().await;
                 }
             }
         });
@@ -288,6 +312,56 @@ impl Offline {
             Sent::Queued => Submitted::Queued(request_id),
             _ => Submitted::Dropped,
         }
+    }
+
+    /// Reports this user's speculative claims to their authorities on
+    /// reconnection. Puts the manager's cloud client under the disconnect
+    /// switch too, if no client was attached yet.
+    pub fn attach_leases(&self, leases: Arc<LeaseManager>) {
+        if self.client.lock().unwrap().is_none() {
+            self.attach_client(leases.client().clone());
+        }
+        *self.leases.lock().unwrap() = Some(leases);
+    }
+
+    /// Speculative claims not yet answered by their authority.
+    pub fn claims_pending(&self) -> usize {
+        let leases = self.leases.lock().unwrap().clone();
+        leases.map_or(0, |l| l.pending().len())
+    }
+
+    /// Runs `reconcile_pending` on the attached lease manager (one at a
+    /// time) and keeps the answers. Returns how many claims were answered.
+    pub async fn reconcile(&self) -> usize {
+        let Some(leases) = self.leases.lock().unwrap().clone() else {
+            return 0;
+        };
+        if self.reconciling.swap(true, Ordering::SeqCst) {
+            return 0;
+        }
+        let answered: Vec<_> = leases
+            .reconcile_pending()
+            .await
+            .into_iter()
+            .filter(|r| r.outcome.is_some())
+            .collect();
+        let n = answered.len();
+        self.stats.lock().unwrap().claims_reconciled += n as u64;
+        {
+            let mut kept = self.reconciled.lock().unwrap();
+            for r in answered {
+                if kept.len() < 1_024 {
+                    kept.push(r);
+                }
+            }
+        }
+        self.reconciling.store(false, Ordering::SeqCst);
+        n
+    }
+
+    /// Answers to speculative claims received since the last call.
+    pub fn take_reconciled(&self) -> Vec<Reconciled> {
+        std::mem::take(&mut *self.reconciled.lock().unwrap())
     }
 
     /// Plans that arrived for queued incident reports since the last call.
@@ -427,6 +501,13 @@ impl Offline {
         tokio::spawn(async move {
             o.flush().await;
         });
+        // In parallel: claims go to their authorities, not to peers.
+        if self.claims_pending() > 0 {
+            let o = self.clone();
+            tokio::spawn(async move {
+                o.reconcile().await;
+            });
+        }
     }
 
     /// Empties the pending queue: drops expired entries, then sends the
