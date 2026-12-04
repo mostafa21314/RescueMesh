@@ -12,6 +12,7 @@
 //! cloud client, and restores them when the time is up.
 
 pub mod link;
+pub mod queue;
 
 use crate::p2p::Peer;
 use crate::Client;
