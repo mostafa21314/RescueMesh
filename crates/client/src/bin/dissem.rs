@@ -97,6 +97,9 @@ fn describe(p: &PeerPayload) -> String {
             ..
         } => format!("ASSIGNMENT {resource_id} → {assignee}"),
         PeerPayload::Note { text } => text.clone(),
+        PeerPayload::CatchUp { zone, window_ms } => {
+            format!("CATCH-UP request for zone {zone}, last {window_ms} ms")
+        }
         PeerPayload::Rumor { item, .. } => describe(item),
     }
 }
