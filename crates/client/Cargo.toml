@@ -21,6 +21,10 @@ path = "src/bin/stress.rs"
 name = "p2pbench"
 path = "src/bin/p2pbench.rs"
 
+[[bin]]
+name = "lease"
+path = "src/bin/lease.rs"
+
 [dependencies]
 anyhow.workspace = true
 sysinfo.workspace = true
