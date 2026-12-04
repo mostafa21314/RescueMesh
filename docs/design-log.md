@@ -862,3 +862,49 @@ addresses on timeout/failure).
 `DiscoveryTable` maintains `by_zone` and `by_capability` indexes updated atomically on
 zone moves and expiry sweeps, plus an incrementally maintained `fnv1a` XOR digest
 (`presence_digest` in `NodeStatus`) so 3-node convergence can be verified directly.
+
+## Phase 2: leases, reservations and conflict reconciliation (D59–D67)
+
+Full write-up, alternatives, limitations and measurements:
+[phase2-leases-conflicts.md](phase2-leases-conflicts.md) (decisions L1–L9 there).
+Protocol 4.
+
+### D59. One authority per item: the owner of its asset partition (L1, decided with the team)
+Alternatives: majority (2-of-3) CAS per version; the elected server. The owner
+gives exclusive grants with no extra round and reuses protocol 3's partitions
+and cold-rejoin quarantine; the elected server would bring back failover and
+split-winner double grants. Cost: the muted node's items are only claimable
+speculatively during an outage (measured).
+
+### D60. Per-item version numbers; time only for lease expiry (L2, decided)
+A single writer makes a version vector collapse to one counter. Holders count
+lease time from their own send time minus 250 ms, so expiry is safe without
+synchronized clocks. Speculative claim intervals use the client clock (limitation).
+
+### D61. Push + revision-cursor repair + recovery for lease records (L3, decided)
+`LeaseReplicate` (control lane), `SyncRequest.lease_after` / `SyncReply.leases`,
+and lease records in `RecoveryChunk`. Higher version wins on merge.
+
+### D62. Leases share resource capacity with the planner (L4, decided)
+A resource lease is a hold in the owner's issued-reservation ledger, so a client
+lease and a planner assignment never use the same units.
+
+### D63. Unreachable authority → labelled speculative claim (L5, decided)
+Not a grant by another node (would break D59). Reported by `reconcile_pending()`
+on reconnection; P2P `AssignmentUpdate.speculative` labels it to other peers.
+
+### D64. Conflicts detected on overlapping intervals beyond capacity (L6, decided)
+Version-only detection would flag normal reuse after the claim ended.
+
+### D65. Winner: grants are never revoked; speculative by priority, then op_id (L7, decided with the team)
+Changed during development: the first rule ranked every overlapping span and
+could revoke a running grant in favour of an ended one; leasebench found 2–3
+double holdings per run at 10–30 % disconnection, 0 after the change.
+
+### D66. RECONCILIATION ends on acknowledgements or operator resolve (L8, decided with the team)
+Explicit `must_acknowledge` (reporting loser + revoked holders), fixed at
+detection. Changed during development from a derived set that waited forever on
+claims released long before (1–8 unresolved per run → 0).
+
+### D67. `LeaseManager` owns the speculative queue (L9, decided)
+No offline API existed on December 4; the offline layer calls `reconcile_pending()`.

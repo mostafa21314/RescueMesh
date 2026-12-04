@@ -13,6 +13,15 @@ assignment updates straight to each other; seven design decisions, each implemen
 both ways and measured over 350 runs, in [docs/p2p.md](docs/p2p.md)
 (`target/release/peer` for the demo, `target/release/p2pbench` for the study).
 
+**Phase 2, leases and conflict reconciliation (protocol 4):** resources and
+response tasks are claimed through time-limited leases decided by one authority
+per item and replicated with versions; claims taken while the authority is
+unreachable are labelled speculative and reconciled on reconnection, and
+contradictions put the item in a visible RECONCILIATION state. Design,
+alternatives, limits and measurements in
+[docs/phase2-leases-conflicts.md](docs/phase2-leases-conflicts.md)
+(`scripts/demo_conflict.sh` for the "Conflicting claim" demo, `leasebench` for the study).
+
 CSCE 4411 Distributed Systems term project (Group 7), in Rust.
 
 **Current transport: UDP Request–Reply.** Any Windows/Linux PC can be a server,

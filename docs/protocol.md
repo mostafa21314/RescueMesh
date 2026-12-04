@@ -7,6 +7,12 @@ write-up, demo commands, and the limits of the recovery model.
 
 ## Transport and framing
 
+Application protocol **4** adds Phase 2 leases: `LeaseRequest`/`LeaseReply`,
+`LeaseReplicate`, `LeaseQuery`/`LeaseTable`, a lease cursor in
+`SyncRequest`/`SyncReply`, lease records in `RecoveryChunk`, and `Status.leases`.
+See [phase2-leases-conflicts.md](phase2-leases-conflicts.md). Rebuild every peer
+and client together.
+
 Application protocol **3** adds exclusive asset partitions, bounded reservation
 leases, allocation diagnostics, explicit shortfall CSV metrics and election-bid
 batching. See [allocation-v3.md](allocation-v3.md) for its guarantees and limits.
