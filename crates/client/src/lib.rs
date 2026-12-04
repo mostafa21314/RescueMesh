@@ -7,6 +7,7 @@
 //! request carries the highest epoch the client has seen in any response.
 
 pub mod lease;
+pub mod offline;
 pub mod p2p;
 pub mod stats;
 pub mod stress;
