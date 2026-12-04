@@ -1,5 +1,6 @@
 //! Offline operation and reconnection (docs/offline.md).
 
+use client::offline::link::LinkState;
 use client::offline::{Offline, OfflineConfig};
 use client::p2p::directory::Resolver;
 use client::p2p::*;
@@ -121,4 +122,34 @@ async fn a_disconnected_peer_receives_nothing() {
     bob.set_offline(false);
     alice.send("bob", note("again")).await.unwrap();
     assert_eq!(got.load(Ordering::SeqCst), 1);
+}
+
+/// Waits (up to 2 s) until the layer reports `want`.
+async fn until(off: &Offline, want: LinkState) {
+    let mut rx = off.watch_state();
+    tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|s| *s == want))
+        .await
+        .expect("state change in time")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn missed_heartbeats_mark_the_user_offline_and_an_answer_brings_it_back() {
+    let resolver = Arc::new(Resolver::fixed([]));
+    let alice = peer("alice", &resolver).await;
+    let off = Offline::start(alice.clone(), fast());
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(off.is_online());
+
+    alice.set_offline(true);
+    until(&off, LinkState::Offline).await;
+    let s = off.stats();
+    assert_eq!(s.went_offline, 1);
+    assert!(s.heartbeat_failures >= 2, "{s:?}");
+
+    alice.set_offline(false);
+    until(&off, LinkState::Online).await;
+    let s = off.stats();
+    assert_eq!(s.came_back, 1);
+    assert!(s.last_offline_for_ms >= 50, "{s:?}");
 }
