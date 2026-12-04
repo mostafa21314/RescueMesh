@@ -955,3 +955,78 @@ Gossip without acks lost 4–7 points at 20 % loss; flood without acks still rea
 but not every rumor. Acks are a per-peer P2P setting shared with direct messages, so they stay
 on. A copy that fails after the P2P retries is handed to the `on_undeliverable` hook, where
 the offline layer can keep it as a pending update.
+
+## Phase 2: offline operation and reconnection (D68–D75)
+
+Policy, results and limitations: [offline.md](offline.md) (O1–O8 there). No protocol
+version change: `PeerPayload::CatchUp` is a new P2P payload and cloud messages are unchanged.
+
+### D68. Connectivity is decided from presence heartbeats (O1, decided)
+Alternatives: probing peers, a separate ping to a cloud node, the OS link state. Before this
+layer nothing sent heartbeats (the `peer` and `dissem` demos only registered), so every user
+fell out of the directory 15 s after registering even while online; the heartbeat loop was
+needed anyway, so it doubles as the connectivity test. Any reply counts as "answered", even
+a refusal because the lease expired, since it proves the path works; a refusal also triggers
+a new registration. Probing peers confuses "my link is down" with "they are down", and the
+OS link state does not see a cut beyond the first hop.
+
+### D69. Heartbeat every 3 s, offline after 2 misses, online at the first answer (O2, decided)
+A single lost UDP heartbeat must not mark a user offline, so `miss_limit` is 2. A 3 s period
+leaves room for four lost heartbeats inside the 15 s presence lease. With the simulated
+switch, detection took about 1.4–1.7 periods to go offline and under one period to come
+back (offline.md, Results). On a real dead link each heartbeat also waits for the directory
+client's retries (about 4.8 s), so detection there is slower; this is documented as a
+limitation rather than cutting requests short, because cancelling a request on the reliable
+stream would leave a late reply to be mistaken for the next answer.
+
+### D70. The sender keeps undelivered updates; no cloud mailbox (O3, decided)
+Follows D51 (no cloud relay): payloads stay out of the cloud, which only sees heartbeats,
+reports and lease operations. The sender of a direct update, or the forwarder of a
+disseminated copy (dissemination's `on_undeliverable` hook), is the "other peer" the spec
+allows to retain a pending update. Kept on `Unreachable`, `UnknownPeer` (the addressee's
+lease ran out while it was away) and `Directory`; `WrongPeer` and `TooLarge` would fail
+again and are dropped. While the sender itself is offline nothing is attempted: updates go
+straight to the queue instead of spending the P2P retry budget on a dead network.
+
+### D71. A newer version replaces the queued older one, per addressee and item (O4, decided)
+Receivers keep only the newest version of an item (dissemination's `versioned`
+suppression), so delivering an older queued version is wasted traffic and can briefly show
+stale state. The key is (addressee, `item_version` key): one user's backlog never affects
+another's. An older or equal version arriving later is refused. Notes have no version and
+incident reports are separate requests, so neither is ever merged. In the demo, carol's
+v1 for alice is replaced by v2 while alice is away.
+
+### D72. Retention: a deadline per entry and a size cap (O5, decided)
+The spec asks for retention limits. Each entry's deadline is fixed when it is queued: the
+earliest of 60 s and the item's own end (an offer's or assignment's `expires_at_ms`, an
+incident's `timestamp_ms + ttl_ms`, a rumor's 30 s age limit, past which receivers drop it
+anyway). An offer delivered after it expired is wrong, not just late. At most 1,024 entries
+per user, the oldest dropped first, since the newest updates are the most likely to matter.
+Drops are counted separately (`obsolete`, `expired`, `overflow`).
+
+### D73. Flush in order per destination, destinations in parallel (O6, decided)
+Alternatives: one global order, or every entry in parallel. Updates to one peer keep their
+order (an incident, then its correction), and one dead peer does not delay the rest. At a
+destination's first failure that entry is requeued as tried and the remaining entries are
+restored untried, in order, so attempt counts stay honest. The queue is flushed on
+reconnection and retried every 5 s while online, which covers addressees that were away and
+came back. Only one flush runs at a time.
+
+### D74. Incident reports are resubmitted under their original request id (O7, decided)
+`Client::submit_with_id` (the old `submit` now calls it with a fresh id). The cloud answers a
+repeated `request_id` from its results table, so a report whose first submission reached the
+cloud and only lost its reply is still planned once. Tested on the real 3-node cloud: a
+report made offline is planned after reconnection under its original id, with exactly one
+result on every node. Speculative lease claims follow the same pattern through D67:
+`reconcile_pending()` runs on reconnection and is retried while the authority is away.
+
+### D75. Catch-up from two zone peers with a relative window (O8, decided)
+Alternatives: rely on senders' retries only, or full anti-entropy with a digest exchange.
+Retries depend on each sender staying up and keeping the update for 60 s. Every user keeps
+the latest version of each zone item it received (120 s, 4,096 items); a returning user
+asks 2 random peers of each zone it follows for the items received in the last
+`outage + one heartbeat + 1 s`. The window is relative, so no clocks need agree, and asking
+two peers tolerates one of them being away too. A digest exchange would cost a round of
+metadata on every reconnection for items that are already versioned. The request is
+consumed by the answering user's offline layer through a P2P interceptor, so applications
+never see it.
