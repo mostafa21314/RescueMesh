@@ -1,7 +1,7 @@
 //! Offline operation and reconnection (docs/offline.md).
 
 use client::offline::link::LinkState;
-use client::offline::{Offline, OfflineConfig};
+use client::offline::{Offline, OfflineConfig, Sent};
 use client::p2p::directory::Resolver;
 use client::p2p::*;
 use common::peer::{Envelope, PeerPayload};
@@ -174,4 +174,22 @@ async fn disconnect_for_cuts_p2p_and_cloud_then_restores_both() {
     until(&off, LinkState::Online).await;
     assert!(!off.is_disconnected() && !alice.is_offline() && !cloud.is_offline());
     assert_eq!(off.stats().came_back, 1);
+}
+
+#[tokio::test]
+async fn updates_sent_while_offline_are_queued_not_sent() {
+    let resolver = Arc::new(Resolver::fixed([]));
+    let alice = peer("alice", &resolver).await;
+    let (h, got) = counting();
+    let _bob = peer_with("bob", &resolver, h).await;
+    let off = Offline::start(alice.clone(), fast());
+
+    off.disconnect(true);
+    until(&off, LinkState::Offline).await;
+    let sent_before = alice.stats().sent_failed;
+    assert!(matches!(off.send("bob", note("1")).await, Sent::Queued));
+    assert!(matches!(off.send("bob", note("2")).await, Sent::Queued));
+    assert_eq!(off.queued(), 2);
+    assert_eq!(alice.stats().sent_failed, sent_before, "no attempt was made");
+    assert_eq!(got.load(Ordering::SeqCst), 0);
 }

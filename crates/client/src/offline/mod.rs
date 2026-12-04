@@ -10,13 +10,18 @@
 //! [`Offline::disconnect_for`] simulates losing the network: one switch cuts
 //! the user's P2P traffic, its directory requests and (if attached) its
 //! cloud client, and restores them when the time is up.
+//!
+//! While the user is offline, [`Offline::send`] keeps P2P updates in a local
+//! pending queue ([`queue`]) instead of sending them into a dead network.
 
 pub mod link;
 pub mod queue;
 
-use crate::p2p::Peer;
+use crate::p2p::{Delivery, Peer, SendError};
 use crate::Client;
+use common::peer::PeerPayload;
 use link::{Change, Link, LinkState};
+use queue::{Limits, Pending, PendingQueue, QueueStats};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -29,6 +34,8 @@ pub struct OfflineConfig {
     pub heartbeat_every: Duration,
     /// Unanswered heartbeats in a row before the user counts as offline.
     pub miss_limit: u32,
+    /// Retention limits of the pending queue.
+    pub limits: Limits,
 }
 
 impl Default for OfflineConfig {
@@ -36,8 +43,21 @@ impl Default for OfflineConfig {
         Self {
             heartbeat_every: Duration::from_secs(3),
             miss_limit: 2,
+            limits: Limits::default(),
         }
     }
+}
+
+/// What [`Offline::send`] did with an update.
+#[derive(Clone, Debug)]
+pub enum Sent {
+    /// Delivered and acknowledged now.
+    Delivered(Delivery),
+    /// Kept in the pending queue for a later attempt.
+    Queued,
+    /// Not delivered and not kept: refused by the queue (obsolete or
+    /// expired), or a failure a retry cannot fix.
+    Dropped(Option<SendError>),
 }
 
 /// Counters for one user.
@@ -71,6 +91,7 @@ pub struct Offline {
     client: Mutex<Option<Arc<Client>>>,
     /// Ends the current simulated disconnection.
     reconnect_timer: Mutex<Option<AbortHandle>>,
+    queue: Mutex<PendingQueue>,
     tasks: Mutex<Vec<AbortHandle>>,
 }
 
@@ -89,6 +110,7 @@ impl Offline {
     /// Starts the layer for a peer that has already registered.
     pub fn start(peer: Arc<Peer>, cfg: OfflineConfig) -> Arc<Offline> {
         let (state, _) = watch::channel(LinkState::Online);
+        let limits = cfg.limits;
         let o = Arc::new(Offline {
             peer,
             link: Mutex::new(Link::new(cfg.miss_limit)),
@@ -97,6 +119,7 @@ impl Offline {
             state,
             client: Mutex::new(None),
             reconnect_timer: Mutex::new(None),
+            queue: Mutex::new(PendingQueue::with_limits(limits)),
             tasks: Mutex::new(Vec::new()),
         });
         let weak = Arc::downgrade(&o);
@@ -130,6 +153,39 @@ impl Offline {
     /// Whether the last heartbeats say the user can reach the cloud.
     pub fn is_online(&self) -> bool {
         *self.state.borrow() == LinkState::Online
+    }
+
+    /// Sends a P2P update to `to`, or keeps it in the pending queue while
+    /// the user is offline (no attempt is made: the network is known dead).
+    pub async fn send(&self, to: &str, payload: PeerPayload) -> Sent {
+        if !self.is_online() {
+            return self.enqueue(Pending::Peer {
+                to: to.into(),
+                payload,
+                ttl: 0,
+            });
+        }
+        match self.peer.send(to, payload).await {
+            Ok(d) => Sent::Delivered(d),
+            Err(e) => Sent::Dropped(Some(e)),
+        }
+    }
+
+    fn enqueue(&self, pending: Pending) -> Sent {
+        let now = common::unix_ms();
+        match self.queue.lock().unwrap().push(pending, now) {
+            Some(_) => Sent::Queued,
+            None => Sent::Dropped(None),
+        }
+    }
+
+    /// Updates waiting in the pending queue.
+    pub fn queued(&self) -> usize {
+        self.queue.lock().unwrap().len()
+    }
+
+    pub fn queue_stats(&self) -> QueueStats {
+        self.queue.lock().unwrap().stats()
     }
 
     /// Puts the user's cloud client under the same disconnect switch.
