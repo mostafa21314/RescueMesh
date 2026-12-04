@@ -295,10 +295,21 @@ impl Client {
 
     /// Submits one incident and waits for a plan or for the attempts to run out.
     pub async fn submit(&self, incident: Incident, complexity: u32) -> Outcome {
-        let request_id = RequestId {
-            client_id: self.client_id,
-            seq: self.seq.fetch_add(1, Ordering::Relaxed),
-        };
+        self.submit_with_id(self.next_request_id(), incident, complexity)
+            .await
+    }
+
+    /// As [`Client::submit`], under a given `request_id`. Submitting again
+    /// under the same id is idempotent: a node that already has the result
+    /// answers from its results table, so the incident is planned at most
+    /// once. The offline layer resubmits a report kept while the cloud was
+    /// unreachable this way.
+    pub async fn submit_with_id(
+        &self,
+        request_id: RequestId,
+        incident: Incident,
+        complexity: u32,
+    ) -> Outcome {
         let (tx, mut rx) = mpsc::unbounded_channel();
         self.dispatch.pending.lock().unwrap().insert(request_id, tx);
         let pending = PendingRequest {
