@@ -143,8 +143,75 @@ pub enum PeerPayload {
         #[serde(default)]
         lease_version: u64,
     },
+    /// A responder acknowledges an incident ("on my way"), disseminated to the
+    /// incident's zone and sent to its owner (docs/dissemination.md).
+    IncidentAck {
+        incident_id: Uuid,
+        by: UserId,
+        /// The incident version being acknowledged; a newer ack by the same
+        /// user replaces an older one.
+        version: u64,
+    },
     /// Free text, for the interactive demo.
     Note { text: String },
+    /// Dissemination wrapper (docs/dissemination.md): `item` travels to every
+    /// subscriber of `zone`, possibly through other peers. `rumor_id` is fixed
+    /// by the origin and identical in every copy, so a peer recognises a copy
+    /// it has already seen whoever forwarded it; the envelope's `msg_id` only
+    /// identifies one hop. The hops still allowed are the envelope's `ttl`.
+    Rumor {
+        rumor_id: Uuid,
+        origin: UserId,
+        /// Origin's clock when it published, Unix microseconds: age limit and
+        /// end-to-end latency.
+        origin_at_us: u64,
+        zone: ZoneId,
+        /// Transmissions from the origin to this copy (1 = sent by the origin).
+        hops: u8,
+        item: Box<PeerPayload>,
+    },
+}
+
+impl PeerPayload {
+    /// The item an update is about and its version, for "newer replaces
+    /// older": two payloads with the same key describe the same item.
+    pub fn item_version(&self) -> Option<(String, u64)> {
+        match self {
+            PeerPayload::IncidentSummary {
+                incident_id,
+                version,
+                ..
+            } => Some((format!("incident:{incident_id}"), *version)),
+            PeerPayload::ResourceOffer {
+                resource_id,
+                version,
+                ..
+            } => Some((format!("offer:{resource_id}"), *version)),
+            PeerPayload::AssignmentUpdate {
+                incident_id,
+                resource_id,
+                version,
+                ..
+            } => Some((format!("assign:{incident_id}:{resource_id}"), *version)),
+            PeerPayload::IncidentAck {
+                incident_id,
+                by,
+                version,
+            } => Some((format!("ack:{incident_id}:{by}"), *version)),
+            PeerPayload::Note { .. } => None,
+            PeerPayload::Rumor { item, .. } => item.item_version(),
+        }
+    }
+
+    /// The zone an item belongs to, where the payload says so.
+    pub fn zone(&self) -> Option<ZoneId> {
+        match self {
+            PeerPayload::IncidentSummary { zone, .. }
+            | PeerPayload::ResourceOffer { zone, .. }
+            | PeerPayload::Rumor { zone, .. } => Some(*zone),
+            _ => None,
+        }
+    }
 }
 
 /// One logical peer message. Retries reuse `msg_id` and `sent_at_us`.
@@ -282,6 +349,26 @@ mod tests {
             text: "x".repeat(MAX_DATAGRAM),
         };
         assert!(PeerMsg::Data(e).to_datagram().is_none());
+    }
+
+    #[test]
+    fn rumor_round_trips_and_fits_one_datagram() {
+        let mut e = envelope();
+        let item = e.payload.clone();
+        e.ttl = 3;
+        e.payload = PeerPayload::Rumor {
+            rumor_id: Uuid::new_v4(),
+            origin: "u1".into(),
+            origin_at_us: 1,
+            zone: 3,
+            hops: 1,
+            item: Box::new(item.clone()),
+        };
+        assert_eq!(e.payload.item_version(), item.item_version());
+        assert_eq!(e.payload.zone(), Some(3));
+        let msg = PeerMsg::Data(e);
+        let bytes = msg.to_datagram().expect("a rumor fits one datagram");
+        assert_eq!(PeerMsg::from_datagram(&bytes), Some(msg));
     }
 
     #[test]

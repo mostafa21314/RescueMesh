@@ -21,6 +21,12 @@ contradictions put the item in a visible RECONCILIATION state. Design,
 alternatives, limits and measurements in
 [docs/phase2-leases-conflicts.md](docs/phase2-leases-conflicts.md)
 (`scripts/demo_conflict.sh` for the "Conflicting claim" demo, `leasebench` for the study).
+**Phase 2, dissemination with duplicate suppression and bounded forwarding:** users
+subscribe to zones through the Discovery Service; incident summaries, acknowledgements,
+offers and assignments spread peer to peer by flooding a ring overlay with rumor-id and
+version suppression and an automatic hop limit; four forwarding and four suppression
+methods measured over 365 runs, in [docs/dissemination.md](docs/dissemination.md)
+(`target/release/dissem` for the demo, `target/release/dissembench` for the study).
 
 CSCE 4411 Distributed Systems term project (Group 7), in Rust.
 

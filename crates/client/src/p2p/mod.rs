@@ -22,6 +22,7 @@
 //!   users of one process share one ([`Bind::Shared`], an [`Endpoint`]).
 
 pub mod directory;
+pub mod dissem;
 pub mod relay;
 
 use common::peer::*;
@@ -563,6 +564,28 @@ impl Peer {
     /// Sends `payload` directly to `to`. Retries use the same message id, so
     /// the receiver delivers it once.
     pub async fn send(&self, to: &str, payload: PeerPayload) -> Result<Delivery, SendError> {
+        self.send_with_ttl(to, payload, 0).await
+    }
+
+    /// Endpoints already known from a directory query, so sending to them
+    /// needs no lookup (with `Resolve::Ttl` or `Invalidate`; a stale one is
+    /// handled as any stale cache entry).
+    pub fn remember(&self, records: &[PeerRecord]) {
+        let now = Instant::now();
+        let mut cache = self.inner.cache.lock().unwrap();
+        for r in records {
+            cache.insert(r.user_id.clone(), (r.clone(), now));
+        }
+    }
+
+    /// As [`Peer::send`], with `ttl` forwarding hops left for the receiver
+    /// (the dissemination layer, docs/dissemination.md).
+    pub async fn send_with_ttl(
+        &self,
+        to: &str,
+        payload: PeerPayload,
+        ttl: u8,
+    ) -> Result<Delivery, SendError> {
         let started = Instant::now();
         let inner = &self.inner;
         let (from, from_incarnation) = {
@@ -575,7 +598,7 @@ impl Peer {
             from_incarnation,
             to: to.into(),
             sent_at_us: unix_us(),
-            ttl: 0,
+            ttl,
             ack: inner.cfg.ack_request(),
             payload,
         };

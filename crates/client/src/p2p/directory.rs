@@ -36,6 +36,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct DirectoryCounters {
     pub lookups: AtomicU64,
     pub registrations: AtomicU64,
+    /// `Query` requests (dissemination's subscriber lists).
+    pub queries: AtomicU64,
     /// Peer payloads the cloud carried (P6): messages, and bytes sent for them.
     pub forwarded: AtomicU64,
     pub forward_failed: AtomicU64,
@@ -194,6 +196,29 @@ async fn serve(
                 PeerMsg::LookupReply {
                     record: table.lock().unwrap().get(&user_id).cloned(),
                 }
+            }
+            Message::Peer(PeerMsg::Query {
+                zone,
+                capability,
+                role,
+            }) => {
+                // Zone subscribers for dissemination (docs/dissemination.md).
+                counters.queries.fetch_add(1, Ordering::Relaxed);
+                let mut records: Vec<PeerRecord> = table
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|r| zone.is_none_or(|z| r.zone == z))
+                    .filter(|r| {
+                        capability
+                            .as_deref()
+                            .is_none_or(|c| r.capabilities.iter().any(|x| x == c))
+                    })
+                    .filter(|r| role.is_none_or(|want| r.role == want))
+                    .cloned()
+                    .collect();
+                records.sort_by(|a, b| a.user_id.cmp(&b.user_id));
+                PeerMsg::QueryReply { records }
             }
             Message::Peer(PeerMsg::Forward(env)) => {
                 let msg_id = env.msg_id;

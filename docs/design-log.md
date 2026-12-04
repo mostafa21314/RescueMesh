@@ -908,3 +908,50 @@ claims released long before (1–8 unresolved per run → 0).
 
 ### D67. `LeaseManager` owns the speculative queue (L9, decided)
 No offline API existed on December 4; the offline layer calls `reconcile_pending()`.
+## Phase 2: dissemination with duplicate suppression and bounded forwarding (D59–D64)
+
+Protocol, alternatives and measurements (365 runs): [dissemination.md](dissemination.md);
+tables: [experiments/dissem/summary.md](../experiments/dissem/summary.md).
+
+### D59. Subscriptions are `sub:<zone>` capabilities in the presence record (decided)
+Alternatives: a separate subscription table in the cloud; subscriptions gossiped between
+peers; capabilities in the existing presence record. The record is already replicated,
+expired and recovered by the Discovery Service (D54–D58), and its capability index answers
+"who subscribes to zone z" in one `Query`. A user's location zone and its subscriptions are
+independent.
+
+### D60. A `Rumor` wrapper with an origin-chosen `rumor_id`; hops left in `Envelope::ttl` (decided)
+The P2P `msg_id` names one hop and is new for every forwarder, so it cannot recognise a
+copy that arrives through two forwarders. `rumor_id` is the same in every copy; `ttl`, which
+the P2P layer reserved for this layer, carries the hops still allowed. Every hop stays an
+ordinary acknowledged, identity-checked P2P send (`Peer::send_with_ttl`).
+
+### D61. Forwarding: flood over a ring overlay (`forwarding`) (decided)
+Alternatives built and measured: `direct` (origin sends to all), `flood-all` (everyone
+re-sends to everyone), `flood` (fixed overlay, fanout 4), `gossip` (fanout 4 random targets).
+The overlay is computed independently by every peer from the subscriber list (sorted ring,
+links at distances round(n^(i/f))), so it needs no coordination, is always connected, and
+its diameter gives the hop limit. A first version picked neighbours by rendezvous hashing;
+it was not strongly connected and missed subscribers in tests, so it was replaced. Flood
+reached every subscriber with every rumor at 16–256 users for 4.45 transmissions per
+delivery; gossip sat at the forward-once epidemic limit (98 % at fanout 4, 0–30 % of rumors
+complete); direct is cheapest on the loopback testbed but puts n − 1 sends on the origin.
+
+### D62. Suppression: rumor ids plus the newest version per item (`suppression`) (decided)
+Alternatives: none, exact ids, rotating Bloom filters (1–64 Kibit), ids + versions. Without
+suppression every run became a storm; a 1 Kibit Bloom filter lost rumors; only `versioned`
+delivered no version older than one already delivered (0 vs ≈ 250 per 1,000 under
+reordering), and it forwards 24 % less. Memory is bounded by `seen_cap` and `max_age`; it is
+safe to forget after `max_age` because older rumors are dropped on arrival.
+
+### D63. Bounds: auto hop limit, forward once, 30 s age, 500 forwards/s per user (decided)
+Fixed hop limits of 2–4 lost 20–85 % of subscribers at 32–128 users, so the origin derives
+the limit from the zone's size (flood: diameter + 2, the slack covering a lost shortest link;
+gossip: ⌈log_f n⌉ + 2). The rate limit is a safety valve: 500/s never bound at a 200 rumors/s
+burst, 50/s cut coverage to 37 %, and on its own it does not stop a storm.
+
+### D64. Keep per-hop P2P acknowledgements; failed copies go to the offline layer (decided)
+Gossip without acks lost 4–7 points at 20 % loss; flood without acks still reached 99.9 %
+but not every rumor. Acks are a per-peer P2P setting shared with direct messages, so they stay
+on. A copy that fails after the P2P retries is handed to the `on_undeliverable` hook, where
+the offline layer can keep it as a pending update.
