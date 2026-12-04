@@ -224,6 +224,8 @@ pub struct Offline {
     store: Mutex<LatestStore>,
     /// The catch-up this user is waiting for, if any.
     awaiting: Mutex<Option<Awaiting>>,
+    /// When the user last came back online.
+    came_back_at: Mutex<Option<Instant>>,
     tasks: Mutex<Vec<AbortHandle>>,
 }
 
@@ -262,6 +264,7 @@ impl Offline {
             reconciling: AtomicBool::new(false),
             store: Mutex::new(LatestStore::new(store_limits)),
             awaiting: Mutex::new(None),
+            came_back_at: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
         });
         let weak = Arc::downgrade(&o);
@@ -587,6 +590,18 @@ impl Offline {
         false
     }
 
+    /// When the user last came back online (the first answered heartbeat
+    /// after an outage): the start of every reconnection measurement.
+    pub fn came_back_at(&self) -> Option<Instant> {
+        *self.came_back_at.lock().unwrap()
+    }
+
+    /// Adds an item this user published itself to the catch-up store (the
+    /// store sees only received messages).
+    pub fn remember(&self, item: &PeerPayload) {
+        self.store.lock().unwrap().record(item, common::unix_ms());
+    }
+
     /// The zones this user follows: its subscriptions, or its own zone.
     fn zones(&self) -> Vec<common::ZoneId> {
         let dissem = self.dissem.lock().unwrap().as_ref().and_then(Weak::upgrade);
@@ -789,6 +804,7 @@ impl Offline {
             match change {
                 Change::WentOffline { .. } => s.went_offline += 1,
                 Change::CameBack { offline_for_ms, .. } => {
+                    *self.came_back_at.lock().unwrap() = Some(Instant::now());
                     s.came_back += 1;
                     s.last_offline_for_ms = offline_for_ms;
                 }
