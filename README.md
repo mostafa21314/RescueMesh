@@ -13,6 +13,13 @@ assignment updates straight to each other; seven design decisions, each implemen
 both ways and measured over 350 runs, in [docs/p2p.md](docs/p2p.md)
 (`target/release/peer` for the demo, `target/release/p2pbench` for the study).
 
+**Phase 2, dissemination with duplicate suppression and bounded forwarding:** users
+subscribe to zones through the Discovery Service; incident summaries, acknowledgements,
+offers and assignments spread peer to peer by flooding a ring overlay with rumor-id and
+version suppression and an automatic hop limit; four forwarding and four suppression
+methods measured over 365 runs, in [docs/dissemination.md](docs/dissemination.md)
+(`target/release/dissem` for the demo, `target/release/dissembench` for the study).
+
 CSCE 4411 Distributed Systems term project (Group 7), in Rust.
 
 **Current transport: UDP Request–Reply.** Any Windows/Linux PC can be a server,

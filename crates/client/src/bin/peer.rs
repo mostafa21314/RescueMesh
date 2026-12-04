@@ -128,6 +128,12 @@ fn describe(p: &PeerPayload) -> String {
             resource_id,
             ..
         } => format!("ASSIGNMENT {resource_id} → {assignee}"),
+        PeerPayload::IncidentAck {
+            incident_id, by, ..
+        } => format!("ACK {incident_id} by {by}"),
+        PeerPayload::Rumor {
+            origin, hops, item, ..
+        } => format!("{} (from {origin}, {hops} hops)", describe(item)),
     }
 }
 
