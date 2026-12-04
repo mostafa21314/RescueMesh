@@ -153,3 +153,25 @@ async fn missed_heartbeats_mark_the_user_offline_and_an_answer_brings_it_back() 
     assert_eq!(s.came_back, 1);
     assert!(s.last_offline_for_ms >= 50, "{s:?}");
 }
+
+#[tokio::test]
+async fn disconnect_for_cuts_p2p_and_cloud_then_restores_both() {
+    let resolver = Arc::new(Resolver::fixed([]));
+    let alice = peer("alice", &resolver).await;
+    let off = Offline::start(alice.clone(), fast());
+    let cloud = Arc::new(client::Client::new(common::config::ClientConfig {
+        nodes: vec!["127.0.0.1:9".into()],
+        request_timeout_ms: 100,
+        max_attempts: 1,
+        campus: Default::default(),
+    }));
+    off.attach_client(cloud.clone());
+
+    off.disconnect_for(Duration::from_millis(400));
+    assert!(off.is_disconnected() && alice.is_offline() && cloud.is_offline());
+    until(&off, LinkState::Offline).await;
+
+    until(&off, LinkState::Online).await;
+    assert!(!off.is_disconnected() && !alice.is_offline() && !cloud.is_offline());
+    assert_eq!(off.stats().came_back, 1);
+}

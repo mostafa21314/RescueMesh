@@ -6,10 +6,15 @@
 //! heartbeats tell the user whether it is online: after `miss_limit`
 //! unanswered heartbeats in a row it is offline, and the first answer brings
 //! it back ([`link`]).
+//!
+//! [`Offline::disconnect_for`] simulates losing the network: one switch cuts
+//! the user's P2P traffic, its directory requests and (if attached) its
+//! cloud client, and restores them when the time is up.
 
 pub mod link;
 
 use crate::p2p::Peer;
+use crate::Client;
 use link::{Change, Link, LinkState};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -61,12 +66,19 @@ pub struct Offline {
     stats: Mutex<OfflineStats>,
     link: Mutex<Link>,
     state: watch::Sender<LinkState>,
+    /// The user's cloud client (incident submission, leases), if any.
+    client: Mutex<Option<Arc<Client>>>,
+    /// Ends the current simulated disconnection.
+    reconnect_timer: Mutex<Option<AbortHandle>>,
     tasks: Mutex<Vec<AbortHandle>>,
 }
 
 impl Drop for Offline {
     fn drop(&mut self) {
         for t in self.tasks.lock().unwrap().drain(..) {
+            t.abort();
+        }
+        if let Some(t) = self.reconnect_timer.lock().unwrap().take() {
             t.abort();
         }
     }
@@ -82,6 +94,8 @@ impl Offline {
             cfg,
             stats: Mutex::new(OfflineStats::default()),
             state,
+            client: Mutex::new(None),
+            reconnect_timer: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
         });
         let weak = Arc::downgrade(&o);
@@ -115,6 +129,48 @@ impl Offline {
     /// Whether the last heartbeats say the user can reach the cloud.
     pub fn is_online(&self) -> bool {
         *self.state.borrow() == LinkState::Online
+    }
+
+    /// Puts the user's cloud client under the same disconnect switch.
+    pub fn attach_client(&self, client: Arc<Client>) {
+        client.set_offline(self.peer.is_offline());
+        *self.client.lock().unwrap() = Some(client);
+    }
+
+    /// Simulated network loss (`true`) or recovery (`false`) for everything
+    /// the user sends and receives: P2P, directory and cloud. The layer
+    /// itself is not told; it notices through its heartbeats, as it would
+    /// with a real outage.
+    pub fn disconnect(&self, offline: bool) {
+        if let Some(t) = self.reconnect_timer.lock().unwrap().take() {
+            t.abort();
+        }
+        self.set_switch(offline);
+    }
+
+    /// Disconnects for `duration`, then reconnects.
+    pub fn disconnect_for(self: &Arc<Self>, duration: Duration) {
+        self.disconnect(true);
+        let weak = Arc::downgrade(self);
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(duration).await;
+            if let Some(o) = weak.upgrade() {
+                o.set_switch(false);
+            }
+        });
+        *self.reconnect_timer.lock().unwrap() = Some(timer.abort_handle());
+    }
+
+    /// Whether the simulated disconnection is on.
+    pub fn is_disconnected(&self) -> bool {
+        self.peer.is_offline()
+    }
+
+    fn set_switch(&self, offline: bool) {
+        self.peer.set_offline(offline);
+        if let Some(c) = self.client.lock().unwrap().as_ref() {
+            c.set_offline(offline);
+        }
     }
 
     /// Follows the online/offline state (for the demo and tests).
