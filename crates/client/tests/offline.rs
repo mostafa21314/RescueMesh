@@ -104,3 +104,21 @@ async fn a_disconnected_peer_cannot_send_or_reach_the_directory() {
     alice.send("bob", note("back")).await.unwrap();
     assert_eq!(got.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn a_disconnected_peer_receives_nothing() {
+    let resolver = Arc::new(Resolver::fixed([]));
+    let alice = peer("alice", &resolver).await;
+    let (h, got) = counting();
+    let bob = peer_with("bob", &resolver, h).await;
+
+    bob.set_offline(true);
+    // No acknowledgement comes back, so alice spends her retries and gives up.
+    assert_eq!(alice.send("bob", note("hi")).await.unwrap_err(), SendError::Unreachable);
+    assert_eq!(got.load(Ordering::SeqCst), 0);
+    assert!(bob.stats().dropped_offline >= 1);
+
+    bob.set_offline(false);
+    alice.send("bob", note("again")).await.unwrap();
+    assert_eq!(got.load(Ordering::SeqCst), 1);
+}

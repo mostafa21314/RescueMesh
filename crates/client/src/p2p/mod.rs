@@ -189,6 +189,8 @@ pub struct PeerStats {
     /// Sends and directory requests refused at once because the user was
     /// disconnected (`Peer::set_offline`).
     pub blocked_offline: u64,
+    /// Messages that arrived while disconnected and were dropped unanswered.
+    pub dropped_offline: u64,
     pub ack_messages: u64,
 }
 
@@ -206,6 +208,7 @@ impl std::ops::AddAssign<&PeerStats> for PeerStats {
         self.relayed += o.relayed;
         self.misdelivered += o.misdelivered;
         self.blocked_offline += o.blocked_offline;
+        self.dropped_offline += o.dropped_offline;
         self.delivered += o.delivered;
         self.duplicates += o.duplicates;
         self.refused_wrong_peer += o.refused_wrong_peer;
@@ -701,6 +704,16 @@ impl Inner {
         self.record.lock().unwrap().user_id.clone()
     }
 
+    /// While disconnected nothing arrives: the message is dropped without an
+    /// acknowledgement, so the sender sees the user as unreachable.
+    fn drops_while_offline(&self) -> bool {
+        if !self.offline.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.stats.lock().unwrap().dropped_offline += 1;
+        true
+    }
+
     /// The endpoint to use for `to`, and whether it came from the cache.
     async fn resolve(&self, to: &str) -> Result<(PeerRecord, bool), SendError> {
         let cached = match self.cfg.resolve {
@@ -940,6 +953,9 @@ async fn serve_rr(inner: Arc<Inner>, mut stream: Stream) {
         let Message::Peer(PeerMsg::Data(env)) = msg else {
             continue;
         };
+        if inner.drops_while_offline() {
+            continue;
+        }
         let reply = if inner.accept(&env) {
             (env.ack != AckRequest::None).then(|| inner.ack(vec![env.msg_id]))
         } else {
@@ -986,6 +1002,9 @@ async fn receive_datagrams(endpoint: Arc<Endpoint>) {
         match msg {
             PeerMsg::Data(env) => {
                 let user = recipient(&endpoint, &env.to);
+                if user.as_ref().is_some_and(|u| u.drops_while_offline()) {
+                    continue;
+                }
                 let accepted = user.as_ref().is_some_and(|u| u.accept(&env));
                 let reply = match (accepted, env.ack) {
                     (_, AckRequest::None) => None,
