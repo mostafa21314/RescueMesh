@@ -3,7 +3,8 @@
 use client::offline::{Offline, OfflineConfig};
 use client::p2p::directory::Resolver;
 use client::p2p::*;
-use common::peer::Envelope;
+use common::peer::{Envelope, PeerPayload};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,13 +13,33 @@ fn quiet() -> Handler {
 }
 
 async fn peer(user: &str, resolver: &Arc<Resolver>) -> Arc<Peer> {
+    peer_with(user, resolver, quiet()).await
+}
+
+/// A handler that counts what it receives.
+fn counting() -> (Handler, Arc<AtomicUsize>) {
+    let n = Arc::new(AtomicUsize::new(0));
+    let c = n.clone();
+    (
+        Arc::new(move |_: &Envelope, _| {
+            c.fetch_add(1, Ordering::SeqCst);
+        }),
+        n,
+    )
+}
+
+fn note(text: &str) -> PeerPayload {
+    PeerPayload::Note { text: text.into() }
+}
+
+async fn peer_with(user: &str, resolver: &Arc<Resolver>, handler: Handler) -> Arc<Peer> {
     let p = Peer::bind(
         user,
         1,
         Bind::Own("127.0.0.1:0"),
         P2pConfig::default(),
         resolver.clone(),
-        quiet(),
+        handler,
     )
     .await
     .unwrap();
@@ -60,4 +81,26 @@ async fn an_expired_registration_is_renewed() {
     assert!(off.stats().reregistrations >= 1, "{:?}", off.stats());
     let back = resolver.lookup("alice").await.unwrap().expect("registered again");
     assert_eq!(back.incarnation, alice.record().incarnation);
+}
+
+#[tokio::test]
+async fn a_disconnected_peer_cannot_send_or_reach_the_directory() {
+    let resolver = Arc::new(Resolver::fixed([]));
+    let alice = peer("alice", &resolver).await;
+    let (h, got) = counting();
+    let _bob = peer_with("bob", &resolver, h).await;
+
+    alice.set_offline(true);
+    let t = std::time::Instant::now();
+    assert_eq!(alice.send("bob", note("hi")).await.unwrap_err(), SendError::Unreachable);
+    assert!(t.elapsed() < Duration::from_millis(50), "fails at once, no retries");
+    assert!(alice.heartbeat(None).await.is_err());
+    assert!(alice.register().await.is_err());
+    assert!(alice.query_peers(None, None, None).await.is_err());
+    assert_eq!(alice.stats().blocked_offline, 4);
+    assert_eq!(got.load(Ordering::SeqCst), 0);
+
+    alice.set_offline(false);
+    alice.send("bob", note("back")).await.unwrap();
+    assert_eq!(got.load(Ordering::SeqCst), 1);
 }

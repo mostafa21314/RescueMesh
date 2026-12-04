@@ -32,7 +32,7 @@ use directory::Resolver;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -186,6 +186,9 @@ pub struct PeerStats {
     pub refused_wrong_peer: u64,
     /// Accepted although addressed to somebody else (only without P5's check).
     pub misdelivered: u64,
+    /// Sends and directory requests refused at once because the user was
+    /// disconnected (`Peer::set_offline`).
+    pub blocked_offline: u64,
     pub ack_messages: u64,
 }
 
@@ -202,6 +205,7 @@ impl std::ops::AddAssign<&PeerStats> for PeerStats {
         self.relookups += o.relookups;
         self.relayed += o.relayed;
         self.misdelivered += o.misdelivered;
+        self.blocked_offline += o.blocked_offline;
         self.delivered += o.delivered;
         self.duplicates += o.duplicates;
         self.refused_wrong_peer += o.refused_wrong_peer;
@@ -372,6 +376,8 @@ struct Inner {
     open: Arc<AtomicUsize>,
     cache: Mutex<HashMap<UserId, (PeerRecord, Instant)>>,
     tasks: Mutex<Vec<AbortHandle>>,
+    /// Simulated disconnection (offline layer, docs/offline.md).
+    offline: AtomicBool,
 }
 
 pub struct Peer {
@@ -440,6 +446,7 @@ impl Peer {
             open: Arc::new(AtomicUsize::new(0)),
             cache: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
+            offline: AtomicBool::new(false),
         });
         let mut tasks = Vec::new();
         if let Some(l) = listener {
@@ -489,8 +496,30 @@ impl Peer {
         }
     }
 
+    /// Simulates this user losing (`true`) or regaining (`false`) its network:
+    /// while set, every send and every directory request fails at once, as
+    /// on a dead link. Used by the offline layer's `disconnect` (demo,
+    /// tests, experiments).
+    pub fn set_offline(&self, offline: bool) {
+        self.inner.offline.store(offline, Ordering::SeqCst);
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.inner.offline.load(Ordering::SeqCst)
+    }
+
+    /// Refuses a directory request while disconnected.
+    fn check_online(&self) -> anyhow::Result<()> {
+        if self.is_offline() {
+            self.inner.stats.lock().unwrap().blocked_offline += 1;
+            anyhow::bail!("disconnected (simulated)");
+        }
+        Ok(())
+    }
+
     /// Publishes this peer's record; a newer registration replaces an older one.
     pub async fn register(&self) -> anyhow::Result<()> {
+        self.check_online()?;
         let record = {
             let mut r = self.inner.record.lock().unwrap();
             if r.registered_at_ms == 0 {
@@ -505,6 +534,7 @@ impl Peer {
 
     /// Sends a presence heartbeat to refresh the lease (and optionally move to a new zone).
     pub async fn heartbeat(&self, new_zone: Option<common::ZoneId>) -> anyhow::Result<bool> {
+        self.check_online()?;
         let (user_id, incarnation, seq, lease_ms) = {
             let mut r = self.inner.record.lock().unwrap();
             r.seq = r.seq.saturating_add(1);
@@ -531,6 +561,7 @@ impl Peer {
         capability: Option<String>,
         role: Option<common::peer::PeerRole>,
     ) -> anyhow::Result<Vec<PeerRecord>> {
+        self.check_online()?;
         self.inner.resolver.query(zone, capability, role).await
     }
 
@@ -588,6 +619,12 @@ impl Peer {
     ) -> Result<Delivery, SendError> {
         let started = Instant::now();
         let inner = &self.inner;
+        if self.is_offline() {
+            let mut s = inner.stats.lock().unwrap();
+            s.blocked_offline += 1;
+            s.sent_failed += 1;
+            return Err(SendError::Unreachable);
+        }
         let (from, from_incarnation) = {
             let r = inner.record.lock().unwrap();
             (r.user_id.clone(), r.incarnation)
