@@ -40,7 +40,11 @@
 //! **Catch-up.** Every user keeps the latest version of each item it
 //! receives ([`store`]) and answers a zone peer's
 //! `PeerPayload::CatchUp { zone, window_ms }` with the items about that zone
-//! it received within the window, as ordinary direct payloads.
+//! it received within the window, as ordinary direct payloads. On
+//! reconnection a user sends that request, for each zone it follows (its
+//! subscriptions, or its own zone), to `catchup_peers` online peers of the
+//! zone, with a window covering the outage: updates published while it was
+//! away arrive without waiting for their next version.
 
 pub mod link;
 pub mod queue;
@@ -57,7 +61,7 @@ use common::peer::Envelope;
 use queue::{Entry, Limits, Pending, PendingQueue, QueueStats};
 use store::{LatestStore, StoreLimits};
 use tokio::task::JoinSet;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
@@ -80,6 +84,11 @@ pub struct OfflineConfig {
     pub store: StoreLimits,
     /// Most items sent in answer to one catch-up request (newest kept).
     pub catchup_max_items: usize,
+    /// Zone peers asked for a catch-up on reconnection, per zone (0: none).
+    pub catchup_peers: usize,
+    /// Added to the measured outage for the catch-up window: the link was
+    /// lost up to one heartbeat before the first miss, plus delivery slack.
+    pub catchup_slack: Duration,
 }
 
 impl Default for OfflineConfig {
@@ -91,6 +100,8 @@ impl Default for OfflineConfig {
             retry_every: Duration::from_secs(5),
             store: StoreLimits::default(),
             catchup_max_items: 64,
+            catchup_peers: 2,
+            catchup_slack: Duration::from_secs(1),
         }
     }
 }
@@ -166,7 +177,25 @@ pub struct OfflineStats {
     pub catchups_served: u64,
     /// Items sent in those answers.
     pub catchup_items_sent: u64,
+    /// Catch-up requests this user sent on reconnection.
+    pub catchup_requests: u64,
+    /// Items received from the asked peers in the seconds after a request.
+    pub catchup_items_received: u64,
+    /// Reconnection (first answered heartbeat) → last catch-up item, ms.
+    pub last_catchup_ms: u64,
 }
+
+/// Answers expected after a catch-up request: items from `from` until
+/// `until` count as catch-up, timed from `since` (the reconnection).
+struct Awaiting {
+    from: HashSet<String>,
+    since: Instant,
+    until: Instant,
+}
+
+/// How long after the requests items from the asked peers count as their
+/// answers (for the statistics only).
+const CATCHUP_ANSWER_WINDOW: Duration = Duration::from_secs(3);
 
 pub struct Offline {
     peer: Arc<Peer>,
@@ -193,6 +222,8 @@ pub struct Offline {
     reconciling: AtomicBool,
     /// Latest version of each received item, for catch-up requests.
     store: Mutex<LatestStore>,
+    /// The catch-up this user is waiting for, if any.
+    awaiting: Mutex<Option<Awaiting>>,
     tasks: Mutex<Vec<AbortHandle>>,
 }
 
@@ -230,6 +261,7 @@ impl Offline {
             reconciled: Mutex::new(Vec::new()),
             reconciling: AtomicBool::new(false),
             store: Mutex::new(LatestStore::new(store_limits)),
+            awaiting: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
         });
         let weak = Arc::downgrade(&o);
@@ -513,8 +545,8 @@ impl Offline {
         };
         if let Some(change) = change {
             self.on_change(change);
-            if matches!(change, Change::CameBack { .. }) {
-                self.reconnected();
+            if let Change::CameBack { offline_for_ms, .. } = change {
+                self.reconnected(offline_for_ms);
             }
         }
     }
@@ -539,8 +571,71 @@ impl Offline {
             tokio::spawn(async move { o.answer_catch_up(&to, items).await });
             return true;
         }
-        self.store.lock().unwrap().record(&env.payload, now);
+        let kept = self.store.lock().unwrap().record(&env.payload, now);
+        if kept || env.payload.item_version().is_some() {
+            let mut awaiting = self.awaiting.lock().unwrap();
+            if let Some(a) = awaiting.as_ref().filter(|a| a.from.contains(&env.from)) {
+                if Instant::now() <= a.until {
+                    let mut s = self.stats.lock().unwrap();
+                    s.catchup_items_received += 1;
+                    s.last_catchup_ms = a.since.elapsed().as_millis() as u64;
+                } else {
+                    *awaiting = None;
+                }
+            }
+        }
         false
+    }
+
+    /// The zones this user follows: its subscriptions, or its own zone.
+    fn zones(&self) -> Vec<common::ZoneId> {
+        let dissem = self.dissem.lock().unwrap().as_ref().and_then(Weak::upgrade);
+        match dissem.map(|d| d.subscriptions()) {
+            Some(subs) if !subs.is_empty() => subs,
+            _ => vec![self.peer.record().zone],
+        }
+    }
+
+    /// Asks up to `catchup_peers` online peers of each followed zone for
+    /// what this user missed in the last `window_ms`. Returns the requests
+    /// sent.
+    pub async fn catch_up(&self, window_ms: u64) -> usize {
+        let started = Instant::now();
+        let me = self.peer.user_id();
+        let mut rng = common::rng::Rng::new(common::unix_ms() ^ common::rng::fnv1a(me.as_bytes()));
+        // Listen before asking: an answer can beat the next request.
+        *self.awaiting.lock().unwrap() = Some(Awaiting {
+            from: HashSet::new(),
+            since: started,
+            until: Instant::now() + CATCHUP_ANSWER_WINDOW,
+        });
+        let mut sent = 0;
+        for zone in self.zones() {
+            // Peers located in the zone, and subscribers of it elsewhere.
+            let mut found = Vec::new();
+            for cap in [None, Some(format!("sub:{zone}"))] {
+                let z = cap.is_none().then_some(zone);
+                if let Ok(rs) = self.peer.query_peers(z, cap, None).await {
+                    found.extend(rs.into_iter().map(|r| r.user_id));
+                }
+            }
+            found.sort();
+            found.dedup();
+            found.retain(|u| *u != me);
+            for _ in 0..self.cfg.catchup_peers.min(found.len()) {
+                let who = found.swap_remove(rng.below(found.len() as u64) as usize);
+                let request = PeerPayload::CatchUp { zone, window_ms };
+                if let Some(a) = self.awaiting.lock().unwrap().as_mut() {
+                    a.from.insert(who.clone());
+                    a.until = Instant::now() + CATCHUP_ANSWER_WINDOW;
+                }
+                if self.peer.send(&who, request).await.is_ok() {
+                    sent += 1;
+                }
+            }
+        }
+        self.stats.lock().unwrap().catchup_requests += sent as u64;
+        sent
     }
 
     async fn answer_catch_up(&self, to: &str, items: Vec<PeerPayload>) {
@@ -558,7 +653,7 @@ impl Offline {
     }
 
     /// Runs the reconnection steps without holding up the heartbeats.
-    fn reconnected(self: &Arc<Self>) {
+    fn reconnected(self: &Arc<Self>, offline_for_ms: u64) {
         if let Some(d) = self.dissem.lock().unwrap().as_ref().and_then(Weak::upgrade) {
             d.refresh_views(); // subscriber lists from before the outage are stale
         }
@@ -566,6 +661,14 @@ impl Offline {
         tokio::spawn(async move {
             o.flush().await;
         });
+        if self.cfg.catchup_peers > 0 {
+            let window = offline_for_ms
+                + (self.cfg.heartbeat_every + self.cfg.catchup_slack).as_millis() as u64;
+            let o = self.clone();
+            tokio::spawn(async move {
+                o.catch_up(window).await;
+            });
+        }
         // In parallel: claims go to their authorities, not to peers.
         if self.claims_pending() > 0 {
             let o = self.clone();

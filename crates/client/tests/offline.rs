@@ -53,6 +53,8 @@ fn fast() -> OfflineConfig {
         heartbeat_every: Duration::from_millis(50),
         // Long, so that tests see one flush per reconnection unless they ask.
         retry_every: Duration::from_secs(60),
+        // Off unless a test is about it: requests would land in inboxes.
+        catchup_peers: 0,
         ..OfflineConfig::default()
     }
 }
@@ -402,4 +404,38 @@ async fn a_peer_answers_a_catch_up_request_with_the_latest_versions() {
     assert_eq!(bob_got.load(Ordering::SeqCst), 4, "the request itself was consumed");
     eventually("counted", || off.stats().catchups_served == 1).await;
     assert_eq!(off.stats().catchup_items_sent, 2);
+}
+
+#[tokio::test]
+async fn a_returning_user_catches_up_on_what_it_missed() {
+    let resolver = Arc::new(Resolver::fixed([]));
+    let carol = peer("carol", &resolver).await;
+    let bob = peer("bob", &resolver).await;
+    let _bob_off = Offline::start(bob.clone(), fast());
+    let inbox = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let i = inbox.clone();
+    let alice = peer_with(
+        "alice",
+        &resolver,
+        Arc::new(move |env: &Envelope, _| i.lock().unwrap().push(env.payload.clone())),
+    )
+    .await;
+    let off = Offline::start(
+        alice.clone(),
+        OfflineConfig {
+            catchup_peers: 2,
+            ..fast()
+        },
+    );
+
+    off.disconnect(true);
+    until(&off, LinkState::Offline).await;
+    // Published while alice is away: she cannot receive it.
+    assert!(carol.send("alice", summary(5, 1)).await.is_err());
+    carol.send("bob", summary(5, 1)).await.unwrap();
+    off.disconnect(false);
+    until(&off, LinkState::Online).await;
+    eventually("alice caught up", || inbox.lock().unwrap().contains(&summary(5, 1))).await;
+    let s = off.stats();
+    assert!(s.catchup_requests >= 1 && s.catchup_items_received >= 1, "{s:?}");
 }
