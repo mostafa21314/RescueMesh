@@ -66,7 +66,7 @@ case "$CMD" in
       fi
       echo "[PC $pc ${IPS[$pc]}] starting agent ${extra}..."
       ssh "${SSH_OPTS[@]}" "${SSH_USER}@${IPS[$pc]}" \
-        "cd ${REMOTE_DIR} && mkdir -p phase2-lab/run/pc${pc} && ( [ -f phase2-lab/run/pc${pc}/agent.pid ] && kill \$(cat phase2-lab/run/pc${pc}/agent.pid) 2>/dev/null || true ) && sleep 0.2 && nohup python3 phase2-lab/agent.py --pc ${pc} --lab phase2-lab/lab.zerotier.json ${extra} > phase2-lab/run/pc${pc}/agent.log 2>&1 < /dev/null & echo \$! > phase2-lab/run/pc${pc}/agent.pid" \
+        "cd ${REMOTE_DIR} || exit 1; mkdir -p phase2-lab/run/pc${pc}; if [ -f phase2-lab/run/pc${pc}/agent.pid ]; then kill \$(cat phase2-lab/run/pc${pc}/agent.pid) 2>/dev/null || true; sleep 0.2; fi; nohup python3 phase2-lab/agent.py --pc ${pc} --lab phase2-lab/lab.zerotier.json ${extra} > phase2-lab/run/pc${pc}/agent.log 2>&1 < /dev/null & echo \$! > phase2-lab/run/pc${pc}/agent.pid" \
         && echo "  [PC $pc] started" || echo "  [PC $pc] failed/unreachable (skipped)"
     done
     echo ""

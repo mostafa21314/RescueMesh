@@ -42,7 +42,7 @@ switch ($Command) {
             $target = "$User@$($IPs[$pc])"
             $extra = if ($Controller -eq $pc) { "--start-campaign --hours $Hours" } else { "" }
             Write-Host "[PC $pc $($IPs[$pc])] starting agent $extra ..."
-            & ssh @SshOpts $target "cd $RemoteDir && mkdir -p phase2-lab/run/pc$pc && ( [ -f phase2-lab/run/pc$pc/agent.pid ] && kill `$(cat phase2-lab/run/pc$pc/agent.pid) 2>/dev/null || true ) && sleep 0.2 && nohup python3 phase2-lab/agent.py --pc $pc --lab phase2-lab/lab.zerotier.json $extra > phase2-lab/run/pc$pc/agent.log 2>&1 < /dev/null & echo `$! > phase2-lab/run/pc$pc/agent.pid"
+            & ssh @SshOpts $target "cd $RemoteDir || exit 1; mkdir -p phase2-lab/run/pc$pc; if [ -f phase2-lab/run/pc$pc/agent.pid ]; then kill `$(cat phase2-lab/run/pc$pc/agent.pid) 2>/dev/null || true; sleep 0.2; fi; nohup python3 phase2-lab/agent.py --pc $pc --lab phase2-lab/lab.zerotier.json $extra > phase2-lab/run/pc$pc/agent.log 2>&1 < /dev/null & echo `$! > phase2-lab/run/pc$pc/agent.pid"
             if ($LASTEXITCODE -ne 0) { Write-Warning "[PC $pc] unreachable (skipped)" }
         }
         $dashPc = if ($Controller -ge 1 -and $Controller -le 6) { $Controller } else { 4 }
