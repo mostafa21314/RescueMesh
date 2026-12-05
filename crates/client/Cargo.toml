@@ -32,6 +32,10 @@ path = "src/bin/dissembench.rs"
 name = "offline"
 path = "src/bin/offline.rs"
 
+[[bin]]
+name = "rescuemesh"
+path = "src/bin/rescuemesh.rs"
+
 [dependencies]
 anyhow.workspace = true
 sysinfo.workspace = true

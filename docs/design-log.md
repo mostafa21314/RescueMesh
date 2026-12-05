@@ -1030,3 +1030,22 @@ two peers tolerates one of them being away too. A digest exchange would cost a r
 metadata on every reconnection for items that are already versioned. The request is
 consumed by the answering user's offline layer through a P2P interceptor, so applications
 never see it.
+
+## Phase 2: end-to-end integration with Phase 1 cloud (D76–D77)
+
+Full architecture, demo commands, and end-to-end test: [phase2-integration.md](phase2-integration.md).
+
+### D76. Unified `UserSession` facade over all Phase 1 and Phase 2 layers (decided)
+Alternatives: keep separate per-feature client binaries (`client`, `peer`, `dissem`,
+`offline`, `lease`) that each wire their own subset of layers; provide one `UserSession`
+facade in `crates/client/src/session.rs` that wires `Client`, `Resolver::cluster`,
+`Peer`, `Disseminator`, `Offline`, and `LeaseManager` together with a single lifecycle.
+The facade eliminates duplicated glue code, guarantees every published zone update is
+remembered for peer catch-up, and lets both the unified demo (`rescuemesh`) and
+`tests/e2e_phase2.rs` exercise Phase 1 + Phase 2 through one participant API.
+
+### D77. Combined Phase 1 + Phase 2 convergence check during cloud failure (decided)
+In `rescuemesh` and `tests/e2e_phase2.rs`, cloud server failure is injected while both
+Phase 1 incident planning and Phase 2 discovery/lease traffic are active, verifying that
+`results_digest` and `presence_digest` converge together across all three `cloud-node`
+peers after recovery rather than testing Phase 1 and Phase 2 failures only in isolation.

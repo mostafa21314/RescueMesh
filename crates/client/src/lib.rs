@@ -9,6 +9,7 @@
 pub mod lease;
 pub mod offline;
 pub mod p2p;
+pub mod session;
 pub mod stats;
 pub mod stress;
 

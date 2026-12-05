@@ -4,6 +4,11 @@
 gating](docs/allocation-v3.md) fix cross-node resource double booking. Rebuild
 all six PCs and rerun smoke/pilot tests in new result directories.
 
+**Phase 2, end-to-end integration:** unified `UserSession` facade and `rescuemesh`
+demo CLI exercising Phase 1 cloud + all Phase 2 services together in
+[docs/phase2-integration.md](docs/phase2-integration.md)
+(`target/release/rescuemesh --config config/local/client.toml --scenario all`).
+
 **Phase 2, replicated Discovery/Presence Service:** co-located across the three
 `cloud-node` peers with lease/heartbeat expiry, zone/capability/role queries,
 transparent 3-node failover, and state recovery in [docs/discovery.md](docs/discovery.md).
