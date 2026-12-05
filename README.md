@@ -28,6 +28,11 @@ version suppression and an automatic hop limit; four forwarding and four suppres
 methods measured over 365 runs, in [docs/dissemination.md](docs/dissemination.md)
 (`target/release/dissem` for the demo, `target/release/dissembench` for the study).
 
+**Phase 2, offline operation and reconnection:** heartbeats detect when a user is
+offline; undelivered updates wait in a pending queue with retention limits and are
+flushed, resubmitted or reconciled on reconnection, plus catch-up from zone peers.
+See [docs/offline.md](docs/offline.md) (`target/release/offline` for the demo).
+
 CSCE 4411 Distributed Systems term project (Group 7), in Rust.
 
 **Current transport: UDP Request–Reply.** Any Windows/Linux PC can be a server,

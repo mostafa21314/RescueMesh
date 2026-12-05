@@ -24,8 +24,13 @@ path = "src/bin/p2pbench.rs"
 [[bin]]
 name = "lease"
 path = "src/bin/lease.rs"
+
+[[bin]]
 name = "dissembench"
 path = "src/bin/dissembench.rs"
+[[bin]]
+name = "offline"
+path = "src/bin/offline.rs"
 
 [dependencies]
 anyhow.workspace = true

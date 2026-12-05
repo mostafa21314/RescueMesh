@@ -32,7 +32,7 @@ use directory::Resolver;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -186,6 +186,11 @@ pub struct PeerStats {
     pub refused_wrong_peer: u64,
     /// Accepted although addressed to somebody else (only without P5's check).
     pub misdelivered: u64,
+    /// Sends and directory requests refused at once because the user was
+    /// disconnected (`Peer::set_offline`).
+    pub blocked_offline: u64,
+    /// Messages that arrived while disconnected and were dropped unanswered.
+    pub dropped_offline: u64,
     pub ack_messages: u64,
 }
 
@@ -202,6 +207,8 @@ impl std::ops::AddAssign<&PeerStats> for PeerStats {
         self.relookups += o.relookups;
         self.relayed += o.relayed;
         self.misdelivered += o.misdelivered;
+        self.blocked_offline += o.blocked_offline;
+        self.dropped_offline += o.dropped_offline;
         self.delivered += o.delivered;
         self.duplicates += o.duplicates;
         self.refused_wrong_peer += o.refused_wrong_peer;
@@ -248,6 +255,11 @@ pub struct Delivery {
 /// (sender's clock to receiver's clock; meaningful only on one machine or with
 /// synchronized clocks).
 pub type Handler = Arc<dyn Fn(&Envelope, u64) + Send + Sync>;
+
+/// Sees every delivered message before the handler; returning `true`
+/// consumes it (the handler does not get it). Set after binding, by a layer
+/// that wraps the peer (the offline layer: catch-up requests and replies).
+pub type Interceptor = Arc<dyn Fn(&Envelope) -> bool + Send + Sync>;
 
 pub fn unix_us() -> u64 {
     std::time::SystemTime::now()
@@ -364,6 +376,7 @@ struct Inner {
     cfg: P2pConfig,
     resolver: Arc<Resolver>,
     handler: Handler,
+    interceptor: Mutex<Option<Interceptor>>,
     seen: Mutex<Seen>,
     stats: Mutex<PeerStats>,
     endpoint: Option<Arc<Endpoint>>,
@@ -372,6 +385,8 @@ struct Inner {
     open: Arc<AtomicUsize>,
     cache: Mutex<HashMap<UserId, (PeerRecord, Instant)>>,
     tasks: Mutex<Vec<AbortHandle>>,
+    /// Simulated disconnection (offline layer, docs/offline.md).
+    offline: AtomicBool,
 }
 
 pub struct Peer {
@@ -429,6 +444,7 @@ impl Peer {
             cfg,
             resolver,
             handler,
+            interceptor: Mutex::new(None),
             seen: Mutex::new(Seen {
                 ids: HashSet::new(),
                 order: VecDeque::new(),
@@ -440,6 +456,7 @@ impl Peer {
             open: Arc::new(AtomicUsize::new(0)),
             cache: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
+            offline: AtomicBool::new(false),
         });
         let mut tasks = Vec::new();
         if let Some(l) = listener {
@@ -489,8 +506,36 @@ impl Peer {
         }
     }
 
+    /// Simulates this user losing (`true`) or regaining (`false`) its network:
+    /// while set, every send and every directory request fails at once, as
+    /// on a dead link. Used by the offline layer's `disconnect` (demo,
+    /// tests, experiments).
+    /// Installs (or removes) the [`Interceptor`]: it sees each delivered
+    /// message (once, after duplicate suppression) before the handler.
+    pub fn set_interceptor(&self, interceptor: Option<Interceptor>) {
+        *self.inner.interceptor.lock().unwrap() = interceptor;
+    }
+
+    pub fn set_offline(&self, offline: bool) {
+        self.inner.offline.store(offline, Ordering::SeqCst);
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.inner.offline.load(Ordering::SeqCst)
+    }
+
+    /// Refuses a directory request while disconnected.
+    fn check_online(&self) -> anyhow::Result<()> {
+        if self.is_offline() {
+            self.inner.stats.lock().unwrap().blocked_offline += 1;
+            anyhow::bail!("disconnected (simulated)");
+        }
+        Ok(())
+    }
+
     /// Publishes this peer's record; a newer registration replaces an older one.
     pub async fn register(&self) -> anyhow::Result<()> {
+        self.check_online()?;
         let record = {
             let mut r = self.inner.record.lock().unwrap();
             if r.registered_at_ms == 0 {
@@ -505,6 +550,7 @@ impl Peer {
 
     /// Sends a presence heartbeat to refresh the lease (and optionally move to a new zone).
     pub async fn heartbeat(&self, new_zone: Option<common::ZoneId>) -> anyhow::Result<bool> {
+        self.check_online()?;
         let (user_id, incarnation, seq, lease_ms) = {
             let mut r = self.inner.record.lock().unwrap();
             r.seq = r.seq.saturating_add(1);
@@ -531,6 +577,7 @@ impl Peer {
         capability: Option<String>,
         role: Option<common::peer::PeerRole>,
     ) -> anyhow::Result<Vec<PeerRecord>> {
+        self.check_online()?;
         self.inner.resolver.query(zone, capability, role).await
     }
 
@@ -588,6 +635,12 @@ impl Peer {
     ) -> Result<Delivery, SendError> {
         let started = Instant::now();
         let inner = &self.inner;
+        if self.is_offline() {
+            let mut s = inner.stats.lock().unwrap();
+            s.blocked_offline += 1;
+            s.sent_failed += 1;
+            return Err(SendError::Unreachable);
+        }
         let (from, from_incarnation) = {
             let r = inner.record.lock().unwrap();
             (r.user_id.clone(), r.incarnation)
@@ -662,6 +715,16 @@ impl Peer {
 impl Inner {
     fn me(&self) -> UserId {
         self.record.lock().unwrap().user_id.clone()
+    }
+
+    /// While disconnected nothing arrives: the message is dropped without an
+    /// acknowledgement, so the sender sees the user as unreachable.
+    fn drops_while_offline(&self) -> bool {
+        if !self.offline.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.stats.lock().unwrap().dropped_offline += 1;
+        true
     }
 
     /// The endpoint to use for `to`, and whether it came from the cache.
@@ -868,7 +931,10 @@ impl Inner {
         }
         if self.seen.lock().unwrap().insert(env.msg_id) {
             self.stats.lock().unwrap().delivered += 1;
-            (self.handler)(env, unix_us().saturating_sub(env.sent_at_us));
+            let interceptor = self.interceptor.lock().unwrap().clone();
+            if !interceptor.is_some_and(|i| i(env)) {
+                (self.handler)(env, unix_us().saturating_sub(env.sent_at_us));
+            }
         } else {
             self.stats.lock().unwrap().duplicates += 1;
         }
@@ -903,6 +969,9 @@ async fn serve_rr(inner: Arc<Inner>, mut stream: Stream) {
         let Message::Peer(PeerMsg::Data(env)) = msg else {
             continue;
         };
+        if inner.drops_while_offline() {
+            continue;
+        }
         let reply = if inner.accept(&env) {
             (env.ack != AckRequest::None).then(|| inner.ack(vec![env.msg_id]))
         } else {
@@ -949,6 +1018,9 @@ async fn receive_datagrams(endpoint: Arc<Endpoint>) {
         match msg {
             PeerMsg::Data(env) => {
                 let user = recipient(&endpoint, &env.to);
+                if user.as_ref().is_some_and(|u| u.drops_while_offline()) {
+                    continue;
+                }
                 let accepted = user.as_ref().is_some_and(|u| u.accept(&env));
                 let reply = match (accepted, env.ack) {
                     (_, AckRequest::None) => None,

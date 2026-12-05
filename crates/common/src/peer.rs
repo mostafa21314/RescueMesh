@@ -154,6 +154,12 @@ pub enum PeerPayload {
     },
     /// Free text, for the interactive demo.
     Note { text: String },
+    /// A user back from a disconnection asks a peer in `zone` for the items
+    /// about that zone it received in the last `window_ms` (docs/offline.md,
+    /// "Catch-up"). The window is relative so that no clocks need agree; the
+    /// peer answers with the latest version of each item as ordinary direct
+    /// payloads.
+    CatchUp { zone: ZoneId, window_ms: u64 },
     /// Dissemination wrapper (docs/dissemination.md): `item` travels to every
     /// subscriber of `zone`, possibly through other peers. `rumor_id` is fixed
     /// by the origin and identical in every copy, so a peer recognises a copy
@@ -198,7 +204,7 @@ impl PeerPayload {
                 by,
                 version,
             } => Some((format!("ack:{incident_id}:{by}"), *version)),
-            PeerPayload::Note { .. } => None,
+            PeerPayload::Note { .. } | PeerPayload::CatchUp { .. } => None,
             PeerPayload::Rumor { item, .. } => item.item_version(),
         }
     }
@@ -368,6 +374,19 @@ mod tests {
         assert_eq!(e.payload.zone(), Some(3));
         let msg = PeerMsg::Data(e);
         let bytes = msg.to_datagram().expect("a rumor fits one datagram");
+        assert_eq!(PeerMsg::from_datagram(&bytes), Some(msg));
+    }
+
+    #[test]
+    fn catch_up_request_round_trips() {
+        let mut e = envelope();
+        e.payload = PeerPayload::CatchUp {
+            zone: 2,
+            window_ms: 40_000,
+        };
+        assert_eq!(e.payload.item_version(), None);
+        let msg = PeerMsg::Data(e);
+        let bytes = msg.to_datagram().unwrap();
         assert_eq!(PeerMsg::from_datagram(&bytes), Some(msg));
     }
 

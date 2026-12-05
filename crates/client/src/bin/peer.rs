@@ -113,6 +113,9 @@ async fn local_ip_towards(remote: &str) -> Option<std::net::IpAddr> {
 fn describe(p: &PeerPayload) -> String {
     match p {
         PeerPayload::Note { text } => text.clone(),
+        PeerPayload::CatchUp { zone, window_ms } => {
+            format!("CATCH-UP request for zone {zone}, last {window_ms} ms")
+        }
         PeerPayload::IncidentSummary {
             severity,
             category,
