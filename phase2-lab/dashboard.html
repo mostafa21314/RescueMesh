@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RescueMesh Phase 1 + Phase 2 Live Lab</title>
+<style>
+:root{--bg:#f1f4f7;--surface:#fff;--sunken:#e8edf2;--ink:#0f2130;--muted:#5b6b78;--line:#d5dee6;
+--n1:#6250d6;--n2:#e0658f;--n3:#1a9e8f;--bad:#d03b3b;--warn:#c98a00;--good:#0c8a0c;
+--body:"Barlow",system-ui,-apple-system,"Segoe UI",Ubuntu,sans-serif;--mono:"IBM Plex Mono",ui-monospace,"DejaVu Sans Mono",monospace}
+@media (prefers-color-scheme:dark){:root{--bg:#0c141b;--surface:#131e27;--sunken:#0f1820;--ink:#e7eff5;--muted:#91a2b0;--line:#26343f;--n1:#9085e9;--n2:#e3779d;--n3:#3cc2b2}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.4 var(--body)}
+header{display:flex;flex-wrap:wrap;gap:10px 20px;align-items:center;padding:12px 20px;border-bottom:1px solid var(--line);background:var(--surface)}
+h1{font-size:19px;margin:0;font-weight:700}
+h1 small{font-weight:400;color:var(--muted);font-size:13px}
+.pill{display:inline-block;padding:2px 9px;border-radius:99px;font:600 12px var(--mono);background:var(--sunken);color:var(--muted)}
+.pill.good{background:color-mix(in srgb,var(--good) 16%,transparent);color:var(--good)}
+.pill.bad{background:color-mix(in srgb,var(--bad) 16%,transparent);color:var(--bad)}
+.pill.warn{background:color-mix(in srgb,var(--warn) 18%,transparent);color:var(--warn)}
+.pill.server{background:var(--ink);color:var(--surface)}
+main{padding:14px 20px;max-width:1460px;margin:0 auto}
+.campaign{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin-bottom:12px}
+.campaign-top{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;justify-content:space-between}
+.prog{height:10px;border-radius:6px;background:var(--sunken);overflow:hidden;margin:10px 0 6px}
+.prog>div{height:100%;background:linear-gradient(90deg,var(--n1),var(--n3));transition:width .4s}
+.bar{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin-bottom:12px}
+.bar label{font-size:13px;color:var(--muted)}
+input,select,button{font:inherit;font-size:13px;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:5px 9px}
+input[type=number]{width:74px}
+button{cursor:pointer;font-weight:600}
+button:hover{border-color:var(--ink)}
+button.primary{background:var(--ink);color:var(--surface);border-color:var(--ink)}
+button.danger{color:var(--bad)}
+button:disabled{opacity:.45;cursor:default}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:12px}
+@media (max-width:960px){.grid{grid-template-columns:1fr}}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 14px;border-top:4px solid var(--line)}
+.card.off{opacity:.58}
+.card h2{margin:0 0 6px;font-size:15px;display:flex;justify-content:space-between;align-items:center;gap:6px}
+.card h2 span.ip{font:12px var(--mono);color:var(--muted);font-weight:400}
+.kv{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:8px 0}
+.kv div{background:var(--sunken);border-radius:6px;padding:4px 7px}
+.kv b{display:block;font:600 14px var(--mono)}
+.kv i{font-style:normal;font-size:11px;color:var(--muted)}
+.btns{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
+.btns button{font-size:12px;padding:4px 7px}
+.err{color:var(--bad);font:12px var(--mono);margin-top:6px;word-break:break-word}
+.share{display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--sunken);margin:6px 0 2px}
+.legend{font:12px var(--mono);color:var(--muted)}
+.row2{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:12px;margin-bottom:12px}
+@media (max-width:960px){.row2{grid-template-columns:1fr}}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.panel h3{margin:0 0 8px;font-size:13px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.4px}
+svg{width:100%;height:135px;display:block}
+#log{font:11.5px/1.45 var(--mono);height:290px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+#log .n1{color:var(--n1)}#log .n2{color:var(--n2)}#log .n3{color:var(--n3)}
+table{width:100%;border-collapse:collapse;font:12px/1.4 var(--mono)}
+th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-weight:600}
+.tbl-wrap{max-height:260px;overflow:auto}
+#toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--surface);padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:90vw}
+#toast.on{opacity:1}
+</style>
+</head>
+<body>
+<header>
+  <h1>RescueMesh <small>Phase 1 + Phase 2 · 6-PC ZeroTier Lab</small></h1>
+  <span id="summary" class="pill">connecting…</span>
+  <span id="convRes" class="pill">results …</span>
+  <span id="convPres" class="pill">presence …</span>
+  <span id="from" class="legend"></span>
+</header>
+<main>
+  <section class="campaign">
+    <div class="campaign-top">
+      <div>
+        <strong>Automated Phase 1 + Phase 2 Test Campaign</strong>
+        <span id="campStatus" class="pill">idle</span>
+        <span id="campStage" class="legend"></span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+        <label style="font-size:12px;color:var(--muted)">Hours <input id="campHours" type="number" step="0.1" min="0.05" max="24" value="5"></label>
+        <button id="btnStart5h" class="primary">Start Campaign</button>
+        <button id="btnSmoke">10m Smoke</button>
+        <button id="btnStopCamp" class="danger">Stop Campaign</button>
+      </div>
+    </div>
+    <div class="prog"><div id="campBar" style="width:0%"></div></div>
+    <div class="legend" id="campMeta">Ready. Results will be saved locally on the PC that starts the campaign.</div>
+  </section>
+
+  <div class="bar">
+    <label>Election mode <select id="mode"><option value="on_demand">on_demand</option><option value="per_request">per_request</option></select></label>
+    <button id="restartAll">Restart nodes in mode</button>
+    <span style="width:8px"></span>
+    <label>Load/client <input id="rate" type="number" min="1" max="2000" value="40"> req/s</label>
+    <label>complexity <input id="cx" type="number" min="1" max="50" value="4"></label>
+    <button id="goAll" class="primary">Start all clients</button>
+    <button id="stopAll">Stop all</button>
+    <button id="resetAll">Reset stats</button>
+  </div>
+
+  <div class="grid" id="nodes"></div>
+  <div class="grid" id="clients"></div>
+
+  <div class="panel" style="margin-bottom:12px">
+    <h3>Phase 2 Campaign Stage History (live, newest first)</h3>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>Time (UTC)</th><th>Cycle</th><th>Stage</th><th>Client</th><th>Duration</th><th>Servers/Clients</th><th>Converged</th><th>Status</th><th>Detail</th></tr></thead>
+        <tbody id="campRows"><tr><td colspan="9" class="legend">No campaign stages executed yet.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="row2">
+    <div class="panel">
+      <h3>Phase 1 Completed Requests/sec (all online clients)</h3>
+      <svg id="tput" viewBox="0 0 600 135" preserveAspectRatio="none"></svg>
+      <h3 style="margin-top:10px">p95 Latency per Client PC (ms)</h3>
+      <svg id="lat" viewBox="0 0 600 135" preserveAspectRatio="none"></svg>
+    </div>
+    <div class="panel">
+      <h3>Cloud Node Events (Elections, 20s Mutes, Recovery, Lease Conflicts)</h3>
+      <div id="log"></div>
+    </div>
+  </div>
+</main>
+<div id="toast"></div>
+<script>
+const $ = s => document.querySelector(s);
+const NC = ['', 'var(--n1)', 'var(--n2)', 'var(--n3)'];
+const CC = ['', '', '', '', 'var(--n1)', 'var(--n2)', 'var(--n3)'];
+const tputHist = [], latHist = {4: [], 5: [], 6: []};
+const MAX_PTS = 90;
+let lastCluster = null;
+
+function toast(msg) {
+  const t = $('#toast'); t.textContent = msg; t.classList.add('on');
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('on'), 3500);
+}
+function fmtHMS(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+}
+const fmt = (v, d = 0) => v == null ? '–' : Number(v).toFixed(d);
+const hex = v => v == null ? '–' : '0x' + Number(v).toString(16).slice(0, 8);
+
+async function act(pc, action, extra = {}) {
+  const r = await fetch('/api/act', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({pc, action, ...extra})
+  });
+  const j = await r.json().catch(() => ({error: 'bad reply'}));
+  if (!r.ok || j.error) throw new Error(j.error || JSON.stringify(j));
+  return j;
+}
+async function run(label, fn) {
+  try { const out = await fn(); toast(label + ' ✓'); refresh(); return out; }
+  catch (e) { toast(label + ' failed: ' + e.message); }
+}
+
+function nodeCard(p) {
+  const n = p.node || {}, pr = n.probe;
+  const isServer = pr && pr.server === p.pc && pr.phase === 'ready';
+  let phase = p.unreachable ? ['PC OFFLINE', 'bad'] : !n.running ? ['stopped', 'bad'] : !pr ? ['muted/no reply', 'warn']
+    : pr.phase === 'ready' ? ['ready', 'good'] : [pr.phase, 'warn'];
+  const kv = pr ? `
+    <div><b>${pr.epoch}</b><i>epoch</i></div>
+    <div><b>${pr.server ?? '–'}</b><i>server</i></div>
+    <div><b>${pr.results}</b><i>P1 results</i></div>
+    <div><b>${pr.presence_count ?? 0}</b><i>P2 online</i></div>
+    <div><b>${pr.load_score}</b><i>load</i></div>
+    <div><b>${fmt((pr.cpu_load || 0) * 100)}%</b><i>CPU</i></div>
+    <div><b>${hex(pr.results_digest)}</b><i>res digest</i></div>
+    <div><b>${hex(pr.presence_digest)}</b><i>pres digest</i></div>` : '';
+  return `<div class="card ${p.unreachable || !n.running ? 'off' : ''}" style="border-top-color:${NC[p.pc]}">
+    <h2><span>PC ${p.pc} · Server ${p.pc} ${isServer ? '<span class="pill server">LEADER</span>' : ''}</span>
+      <span><span class="pill ${phase[1]}">${phase[0]}</span> <span class="ip">${p.ip}:${7000 + p.pc}</span></span></h2>
+    <div class="legend">mode ${n.mode || '–'}${n.pid ? ' · pid ' + n.pid : ''}</div>
+    <div class="kv">${kv}</div>
+    <div class="btns">
+      <button data-a="mute" data-ms="5000" data-pc="${p.pc}">Mute 5s</button>
+      <button data-a="mute" data-ms="20000" data-pc="${p.pc}">Mute 20s</button>
+      <button data-a="cpu" data-pc="${p.pc}">CPU 25s</button>
+      <button data-a="kill" data-pc="${p.pc}" class="danger">Kill</button>
+      <button data-a="start" data-pc="${p.pc}">${n.running ? 'Restart' : 'Start'}</button>
+    </div>
+    ${p.unreachable ? `<div class="err">${p.unreachable}</div>` : n.error ? `<div class="err">${n.error}</div>` : ''}
+  </div>`;
+}
+
+function clientCard(p) {
+  const c = p.client || {}, w = c.window || {}, tot = c.totals || {};
+  const okRate = w.seconds ? (w.ok || 0) / w.seconds : 0;
+  const served = w.served_by || {}, sum = Object.values(served).reduce((a, b) => a + b, 0) || 1;
+  const share = [1, 2, 3].map(i => served[i] ? `<span style="width:${100 * served[i] / sum}%;background:${NC[i]}"></span>` : '').join('');
+  const st = p.unreachable ? ['PC OFFLINE', 'bad'] : c.p2_busy ? [`P2: ${c.p2_current}`, 'warn'] : c.active ? ['sending', 'good'] : ['idle', ''];
+  const p2Last = c.p2_last ? `Last P2: ${c.p2_last.scenario} ${c.p2_last.ok ? 'PASS' : 'FAIL'} (${c.p2_last.duration_ms}ms)` : 'No Phase 2 run yet';
+  return `<div class="card ${p.unreachable ? 'off' : ''}" style="border-top-color:${CC[p.pc]}">
+    <h2><span>PC ${p.pc} · Client ${p.pc - 3}</span>
+      <span><span class="pill ${st[1]}">${st[0]}</span> <span class="ip">${p.ip}</span></span></h2>
+    <div class="legend">${p2Last}</div>
+    <div class="kv">
+      <div><b>${fmt(okRate, 1)}</b><i>req / s</i></div>
+      <div><b>${fmt(w.p50, 1)}</b><i>p50 ms</i></div>
+      <div><b>${fmt(w.p95, 1)}</b><i>p95 ms</i></div>
+      <div><b style="color:${w.failed ? 'var(--bad)' : 'inherit'}">${w.failed ?? 0}</b><i>failed</i></div>
+      <div><b>${w.retried ?? 0}</b><i>retried</i></div>
+      <div><b>${tot.ok ?? 0}</b><i>total ok</i></div>
+      <div><b>${tot.failed ?? 0}</b><i>total fail</i></div>
+      <div><b>${w.epoch ?? '–'}</b><i>epoch</i></div>
+    </div>
+    <div class="share">${share}</div>
+    <div class="btns">
+      <button data-p2="all" data-pc="${p.pc}">All E2E</button>
+      <button data-p2="discovery" data-pc="${p.pc}">Discovery</button>
+      <button data-p2="p2p" data-pc="${p.pc}">P2P</button>
+      <button data-p2="dissemination" data-pc="${p.pc}">Dissem</button>
+      <button data-p2="offline" data-pc="${p.pc}">Offline</button>
+      <button data-p2="conflict" data-pc="${p.pc}">Conflict</button>
+    </div>
+    ${p.unreachable ? `<div class="err">${p.unreachable}</div>` : c.error ? `<div class="err">${c.error}</div>` : ''}
+  </div>`;
+}
+
+function drawLines(svgId, series, colors) {
+  const svg = $(svgId);
+  const all = series.flat().filter(v => v != null && isFinite(v));
+  const maxV = Math.max(10, ...all);
+  let html = `<line x1="0" y1="125" x2="600" y2="125" stroke="var(--line)" stroke-width="1"/>`;
+  series.forEach((pts, idx) => {
+    const coords = pts.map((v, i) => v == null ? null : `${(i / Math.max(1, MAX_PTS - 1)) * 600},${125 - (v / maxV) * 115}`).filter(Boolean);
+    if (coords.length > 1) {
+      html += `<polyline fill="none" stroke="${colors[idx]}" stroke-width="2" points="${coords.join(' ')}"/>`;
+    }
+  });
+  html += `<text x="6" y="14" fill="var(--muted)" font-size="11" font-family="var(--mono)">max ${fmt(maxV, 1)}</text>`;
+  svg.innerHTML = html;
+}
+
+function render(data) {
+  lastCluster = data;
+  $('#from').textContent = `UI served by PC ${data.served_by_pc} (${data.lab.name})`;
+  const servers = data.pcs.filter(p => p.pc <= 3);
+  const clients = data.pcs.filter(p => p.pc >= 4);
+  const upSrv = servers.filter(p => !p.unreachable && p.node && p.node.running).length;
+  const upCli = clients.filter(p => !p.unreachable).length;
+
+  const sum = $('#summary');
+  sum.textContent = `${upSrv}/3 servers · ${upCli}/3 clients online`;
+  sum.className = 'pill ' + (upSrv >= 2 && upCli >= 1 ? 'good' : upSrv >= 1 ? 'warn' : 'bad');
+
+  const ready = servers.filter(p => !p.unreachable && p.node && p.node.probe && p.node.probe.phase === 'ready');
+  const resSame = ready.length >= 2 && new Set(ready.map(p => p.node.probe.results_digest)).size === 1;
+  const presSame = ready.length >= 2 && new Set(ready.map(p => p.node.probe.presence_digest)).size === 1;
+  $('#convRes').textContent = ready.length < 2 ? 'results: <2 ready' : resSame ? 'results: converged' : 'results: syncing';
+  $('#convRes').className = 'pill ' + (resSame ? 'good' : 'warn');
+  $('#convPres').textContent = ready.length < 2 ? 'presence: <2 ready' : presSame ? 'presence: converged' : 'presence: syncing';
+  $('#convPres').className = 'pill ' + (presSame ? 'good' : 'warn');
+
+  // Campaign banner
+  const camp = data.campaign || {};
+  const cs = $('#campStatus');
+  cs.textContent = camp.running ? `RUNNING (cycle ${camp.cycle})` : (camp.stage || 'idle').toUpperCase();
+  cs.className = 'pill ' + (camp.running ? 'good' : camp.failed > 0 ? 'warn' : '');
+  $('#campStage').textContent = camp.running ? `· stage: ${camp.stage} · elapsed ${fmtHMS(camp.elapsed_s)} · left ${fmtHMS(camp.remaining_s)}` : '';
+  $('#campBar').style.width = `${camp.progress_pct || 0}%`;
+  $('#campMeta').textContent = camp.out_dir
+    ? `Controller: PC ${camp.controller_pc} · PASS ${camp.passed} · FAIL ${camp.failed} · SKIP ${camp.skipped} · Results saved on PC ${camp.controller_pc} at: ${camp.out_dir}`
+    : 'Ready. Results are stored incrementally on whichever PC starts the campaign.';
+
+  const rows = (camp.history || []).map(r => `<tr>
+    <td>${r.timestamp.slice(11, 19)}</td><td>${r.cycle}</td><td>${r.stage}</td>
+    <td>${r.client_pc ? 'PC ' + r.client_pc : 'all'}</td><td>${r.duration_ms} ms</td>
+    <td>${r.online_servers}s / ${r.online_clients}c</td>
+    <td>${r.results_converged && r.presence_converged ? 'YES' : 'partial'}</td>
+    <td><span class="pill ${r.status === 'PASS' ? 'good' : r.status === 'FAIL' ? 'bad' : 'warn'}">${r.status}</span></td>
+    <td>${r.detail || ''}</td>
+  </tr>`).join('');
+  $('#campRows').innerHTML = rows || '<tr><td colspan="9" class="legend">No campaign stages executed yet.</td></tr>';
+
+  $('#nodes').innerHTML = servers.map(nodeCard).join('');
+  $('#clients').innerHTML = clients.map(clientCard).join('');
+
+  // Charts
+  let totalRps = 0;
+  clients.forEach(p => {
+    const w = (!p.unreachable && p.client && p.client.window) || {};
+    totalRps += w.seconds ? (w.ok || 0) / w.seconds : 0;
+    latHist[p.pc].push(w.p95 ?? null);
+    if (latHist[p.pc].length > MAX_PTS) latHist[p.pc].shift();
+  });
+  tputHist.push(totalRps);
+  if (tputHist.length > MAX_PTS) tputHist.shift();
+  drawLines('#tput', [tputHist], ['var(--n3)']);
+  drawLines('#lat', [latHist[4], latHist[5], latHist[6]], ['var(--n1)', 'var(--n2)', 'var(--n3)']);
+
+  // Events
+  const ev = [];
+  servers.forEach(p => {
+    ((p.node && p.node.events) || []).forEach(line => ev.push(`<div class="n${p.pc}">[N${p.pc}] ${line.replace(/</g,'&lt;')}</div>`));
+  });
+  $('#log').innerHTML = ev.slice(-80).join('') || '<span class="legend">Waiting for node events…</span>';
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/cluster');
+    if (r.ok) render(await r.json());
+  } catch (_) {}
+}
+
+document.addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.dataset.a) {
+    const pc = Number(b.dataset.pc), a = b.dataset.a;
+    const extra = a === 'mute' ? {duration_ms: Number(b.dataset.ms)} : a === 'start' ? {mode: $('#mode').value} : {};
+    run(`PC ${pc} ${a}`, () => act(pc, a, extra));
+  } else if (b.dataset.p2) {
+    const pc = Number(b.dataset.pc), sc = b.dataset.p2;
+    toast(`Running Phase 2 "${sc}" on PC ${pc}…`);
+    run(`PC ${pc} P2:${sc}`, () => act(pc, 'run_phase2', {scenario: sc}));
+  }
+});
+
+$('#btnStart5h').onclick = () => run('Start campaign', () => act(lastCluster.served_by_pc, 'campaign_start', {
+  hours: Number($('#campHours').value || 5),
+  rate: Number($('#rate').value || 40),
+  complexity: Number($('#cx').value || 4),
+}));
+$('#btnSmoke').onclick = () => run('Start 10m smoke', () => act(lastCluster.served_by_pc, 'campaign_start', {
+  hours: 0.17, rate: 30, complexity: 3,
+}));
+$('#btnStopCamp').onclick = () => run('Stop campaign', () => act((lastCluster.campaign && lastCluster.campaign.controller_pc) || lastCluster.served_by_pc, 'campaign_stop'));
+$('#restartAll').onclick = () => run('Restart nodes', () => Promise.all([1,2,3].map(pc => act(pc, 'start', {mode: $('#mode').value}).catch(() => {}))));
+$('#goAll').onclick = () => run('Start clients', () => Promise.all([4,5,6].map(pc => act(pc, 'go', {rate: Number($('#rate').value), complexity: Number($('#cx').value)}).catch(() => {}))));
+$('#stopAll').onclick = () => run('Stop clients', () => Promise.all([4,5,6].map(pc => act(pc, 'stop').catch(() => {}))));
+$('#resetAll').onclick = () => run('Reset stats', () => Promise.all([4,5,6].map(pc => act(pc, 'reset').catch(() => {}))));
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

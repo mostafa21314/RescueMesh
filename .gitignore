@@ -15,5 +15,6 @@ lab.json
 .tools/
 __pycache__/
 live-demo/run/
+phase2-lab/run/
 live-demo/lab.json
 __pycache__/
