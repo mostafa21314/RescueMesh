@@ -42,7 +42,7 @@ switch ($Command) {
             $target = "$User@$($IPs[$pc])"
             $extra = if ($Controller -eq $pc) { "--start-campaign --hours $Hours" } else { "" }
             Write-Host "[PC $pc $($IPs[$pc])] starting agent $extra ..."
-            & ssh @SshOpts $target "pkill -f 'phase2-lab/agent.py' || true; cd $RemoteDir && mkdir -p phase2-lab/run/pc$pc && nohup python3 phase2-lab/agent.py --pc $pc --lab phase2-lab/lab.zerotier.json $extra > phase2-lab/run/pc$pc/agent.log 2>&1 < /dev/null &"
+            & ssh @SshOpts $target "pkill -f '[p]hase2-lab/agent.py' || true; cd $RemoteDir && mkdir -p phase2-lab/run/pc$pc && nohup python3 phase2-lab/agent.py --pc $pc --lab phase2-lab/lab.zerotier.json $extra > phase2-lab/run/pc$pc/agent.log 2>&1 < /dev/null &"
             if ($LASTEXITCODE -ne 0) { Write-Warning "[PC $pc] unreachable (skipped)" }
         }
         $dashPc = if ($Controller -ge 1 -and $Controller -le 6) { $Controller } else { 4 }
@@ -51,7 +51,7 @@ switch ($Command) {
     'stop' {
         foreach ($pc in 1..6) {
             $target = "$User@$($IPs[$pc])"
-            & ssh @SshOpts $target "pkill -f 'phase2-lab/agent.py' || true; pkill -f 'target/release/cloud-node' || true"
+            & ssh @SshOpts $target "pkill -f '[p]hase2-lab/agent.py' || true; pkill -f '[t]arget/release/cloud-node' || true"
             Write-Host "[PC $pc] stop sent"
         }
     }

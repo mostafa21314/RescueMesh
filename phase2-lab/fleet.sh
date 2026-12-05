@@ -66,7 +66,7 @@ case "$CMD" in
       fi
       echo "[PC $pc ${IPS[$pc]}] starting agent ${extra}..."
       ssh "${SSH_OPTS[@]}" "${SSH_USER}@${IPS[$pc]}" \
-        "pkill -f 'phase2-lab/agent.py' || true; cd ${REMOTE_DIR} && mkdir -p phase2-lab/run/pc${pc} && nohup python3 phase2-lab/agent.py --pc ${pc} --lab phase2-lab/lab.zerotier.json ${extra} > phase2-lab/run/pc${pc}/agent.log 2>&1 < /dev/null &" \
+        "pkill -f '[p]hase2-lab/agent.py' || true; cd ${REMOTE_DIR} && mkdir -p phase2-lab/run/pc${pc} && nohup python3 phase2-lab/agent.py --pc ${pc} --lab phase2-lab/lab.zerotier.json ${extra} > phase2-lab/run/pc${pc}/agent.log 2>&1 < /dev/null &" \
         || echo "  [PC $pc] unreachable (skipped)"
     done
     echo ""
@@ -77,7 +77,7 @@ case "$CMD" in
     echo "=== Stopping agents & cloud-nodes on all 6 PCs ==="
     for pc in 1 2 3 4 5 6; do
       ssh "${SSH_OPTS[@]}" "${SSH_USER}@${IPS[$pc]}" \
-        "pkill -f 'phase2-lab/agent.py' || true; pkill -f 'target/release/cloud-node' || true" \
+        "pkill -f '[p]hase2-lab/agent.py' || true; pkill -f '[t]arget/release/cloud-node' || true" \
         && echo "[PC $pc] stopped" || echo "[PC $pc] unreachable"
     done
     ;;
